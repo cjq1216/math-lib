@@ -4,6 +4,7 @@
   python -m app.cli.backup create [--description "说明"]
   python -m app.cli.backup list
   python -m app.cli.backup restore <filename> [--confirm]
+  python -m app.cli.backup recover
   python -m app.cli.backup cleanup
 """
 
@@ -14,6 +15,7 @@ from app.services.backup_service import (
     cleanup_old_backups,
     create_backup,
     list_backups,
+    recover_interrupted_restore,
     restore_from_backup,
 )
 
@@ -30,13 +32,14 @@ def main() -> None:
     subparsers.add_parser("list", help="列出所有可用备份")
 
     # restore
-    restore_parser = subparsers.add_parser("restore", help="从备份文件恢复数据")
+    restore_parser = subparsers.add_parser("restore", help="停止后端后从备份文件恢复数据")
     restore_parser.add_argument("filename", type=str, help="待恢复的备份文件名 (如 math_bank_backup_xxx.zip)")
     restore_parser.add_argument(
         "--confirm",
         action="store_true",
         help="确认覆盖现有数据库与媒体文件",
     )
+    subparsers.add_parser("recover", help="停止后端后回滚或清理中断的恢复")
 
     # cleanup
     subparsers.add_parser("cleanup", help="执行保留策略清理过期备份")
@@ -82,6 +85,16 @@ def main() -> None:
             print(f"媒体文件数: {res.media_file_count}")
         except Exception as e:
             print(f"恢复失败: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    elif args.command == "recover":
+        try:
+            if recover_interrupted_restore():
+                print("中断恢复已处理，可以重新执行恢复或启动服务。")
+            else:
+                print("没有未完成的恢复。")
+        except Exception as e:
+            print(f"中断恢复处理失败: {e}", file=sys.stderr)
             sys.exit(1)
 
     elif args.command == "cleanup":

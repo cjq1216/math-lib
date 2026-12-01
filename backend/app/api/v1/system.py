@@ -15,7 +15,6 @@ from app.schemas.system import (
     BackupCreateRequest,
     BackupItem,
     RestoreRequest,
-    RestoreResponse,
 )
 from app.services.audit_service import add_audit_event
 from app.services.backup_service import (
@@ -23,7 +22,6 @@ from app.services.backup_service import (
     delete_backup_file,
     get_safe_backup_path,
     list_backups,
-    restore_from_backup,
 )
 
 router = APIRouter()
@@ -82,16 +80,14 @@ def api_list_backups(
 
 @router.post(
     "/restore",
-    response_model=RestoreResponse,
-    summary="从备份文件执行系统恢复",
+    status_code=status.HTTP_409_CONFLICT,
+    summary="离线恢复入口（在线服务不执行覆盖）",
 )
 def api_restore_backup(
-    request: Request,
     payload: RestoreRequest,
     current_user: User = Depends(require_admin),
-    session: Session = Depends(get_session),
-) -> RestoreResponse:
-    """从指定的备份 ZIP 包恢复数据库和媒体文件。需传入 confirm=True 确认。"""
+) -> None:
+    """保留管理员确认和文件名校验；不覆盖在线数据。"""
     if not payload.confirm:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -99,7 +95,7 @@ def api_restore_backup(
         )
 
     try:
-        result = restore_from_backup(payload.filename)
+        get_safe_backup_path(payload.filename)
     except FileNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -108,28 +104,16 @@ def api_restore_backup(
     except ValueError as err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"备份包检验失败: {err}",
-        ) from err
-    except Exception as err:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"恢复执行异常: {err}",
+            detail=str(err),
         ) from err
 
-    add_audit_event(
-        session,
-        action="restore_backup",
-        resource_type="system_backup",
-        actor=current_user,
-        changes={
-            "filename": payload.filename,
-            "pre_restore_backup": result.pre_restore_backup,
-            "restored_media_count": result.media_file_count,
-        },
-        request=request,
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            "在线服务禁止覆盖恢复。请停止所有后端进程后执行 "
+            "python -m app.cli.backup restore <备份文件名> --confirm。"
+        ),
     )
-    session.commit()
-    return result
 
 
 @router.delete(

@@ -56,12 +56,14 @@ class Settings(BaseSettings):
     llm_provider: Literal["minimax", "ollama"] = "minimax"
     minimax_api_key: str = ""
     minimax_base_url: str = "https://api.minimaxi.com/v1"
+    minimax_group_id: str = ""
     minimax_model: str = "MiniMax-Text-01"
 
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:14b"
 
     # ===== Embedding =====
+    embedding_protocol: Literal["openai", "minimax_native"] = "openai"
     embedding_provider: str = "bge-m3"
     embedding_api_key: str = ""
     embedding_base_url: str = "https://api.minimaxi.com/v1"

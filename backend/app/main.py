@@ -2,7 +2,8 @@
 FastAPI 应用入口
 """
 
-from contextlib import asynccontextmanager
+from asyncio import CancelledError, create_task
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +14,15 @@ from loguru import logger
 
 from app.api.v1 import api_router
 from app.core.config import settings
-from app.core.database import init_db
+from app.core.database import engine, init_db
+from app.core.storage_lock import sqlite_database_path, storage_lock
 from app.middleware.request_logging import RequestLoggingMiddleware
 from app.services.health_service import check_liveness, check_readiness
 
 
 # 确保数据目录存在
 def _ensure_data_dirs() -> None:
-    """在应用构造前创建数据库、媒体、日志和导出目录。"""
+    """在服务取得存储锁后准备数据、媒体、日志和导出目录。"""
     media_root = Path(settings.media_root)
     data_root = media_root.parent
     dirs = [
@@ -73,21 +75,39 @@ async def lifespan(app: FastAPI):
     init_db()
     logger.info("Database initialized")
 
-    # 启动时扫描并自愈遗留 running 状态的孤儿后台任务
+    from app.api.v1.llm import run_import_embedding
     from app.core.database import SessionLocal
-    from app.services.task_service import recover_orphaned_tasks
+    from app.services.task_service import recover_import_embedding_tasks, recover_orphaned_tasks
 
     with SessionLocal() as db_session:
         recovered = recover_orphaned_tasks(db_session)
         if recovered > 0:
             logger.warning(f"服务启动自愈：已将 {recovered} 个遗留未完成后台任务标记为中断失败")
-    yield
+        import_task_ids = recover_import_embedding_tasks(db_session)
 
-    logger.info("Shutting down")
+    async def resume_import_tasks() -> None:
+        for task_id in import_task_ids:
+            await run_import_embedding(task_id)
+
+    recovery = create_task(resume_import_tasks()) if import_task_ids else None
+    try:
+        yield
+    finally:
+        if recovery is not None:
+            recovery.cancel()
+            with suppress(CancelledError):
+                await recovery
+        logger.info("Shutting down")
 
 
-# StaticFiles 会在应用构造时检查目录，必须先创建。
-_ensure_data_dirs()
+@asynccontextmanager
+async def _locked_lifespan(app: FastAPI):
+    with storage_lock(sqlite_database_path(settings.sync_database_url), Path(settings.media_root)):
+        try:
+            async with lifespan(app) as state:
+                yield state
+        finally:
+            engine.dispose()
 
 
 # 创建 FastAPI 应用
@@ -95,7 +115,7 @@ app = FastAPI(
     title=settings.app_name,
     description="初中数学题库与学情分析系统",
     version="0.1.0",
-    lifespan=lifespan,
+    lifespan=_locked_lifespan,
     docs_url="/docs" if settings.app_debug else None,
     redoc_url="/redoc" if settings.app_debug else None,
 )
@@ -114,7 +134,7 @@ app.add_middleware(RequestLoggingMiddleware)
 # 静态文件（媒体）
 app.mount(
     "/static",
-    StaticFiles(directory=settings.media_root),
+    StaticFiles(directory=settings.media_root, check_dir=False),
     name="static",
 )
 

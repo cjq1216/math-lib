@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, Field, field_validator
+from pydantic import AfterValidator, Field, StringConstraints, field_validator
 
 from app.models.media import MediaUsageType
 from app.models.question import QuestionType
@@ -128,6 +128,20 @@ class QuestionUpdate(StrictSchema):
     media_items: list[QuestionMediaInput] | None = None
 
     @field_validator("stem", "question_type", "difficulty", "total_score", "is_verified")
+    @classmethod
+    def reject_explicit_null(cls, value):
+        if value is None:
+            raise ValueError("该字段不能为空；不修改时请省略")
+        return value
+
+
+class QuestionApplySuggestions(StrictSchema):
+    question_type: QuestionType | None = None
+    difficulty: int | None = Field(default=None, ge=1, le=5, strict=True)
+    tags: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] | None = None
+    knowledge_point_ids: list[Annotated[int, Field(gt=0, strict=True)]] | None = None
+
+    @field_validator("question_type", "difficulty", "tags", "knowledge_point_ids")
     @classmethod
     def reject_explicit_null(cls, value):
         if value is None:

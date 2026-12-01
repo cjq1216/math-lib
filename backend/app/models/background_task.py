@@ -8,6 +8,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
+from sqlalchemy import Index
 from sqlmodel import JSON, Field, SQLModel
 
 from app.core.datetime_utils import utc_now
@@ -31,12 +32,16 @@ class TaskType(str, Enum):
     EMBED_QUESTION = "embed_question"  # Embedding
     GENERATE_TARGETED = "generate_targeted"  # 针对性出题
     IMPORT_PAPER = "import_paper"  # 试卷导入
+    EMBED_IMPORTED_QUESTIONS = "embed_imported_questions"
 
 
 class BackgroundTask(SQLModel, table=True):
     """后台任务记录"""
 
     __tablename__ = "background_tasks"
+    __table_args__ = (
+        Index("ux_background_tasks_owner_idempotency_key", "created_by", "idempotency_key", unique=True),
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
 
@@ -64,6 +69,7 @@ class BackgroundTask(SQLModel, table=True):
 
     # 触发者
     created_by: Optional[int] = Field(default=None, foreign_key="users.id")
+    idempotency_key: Optional[str] = Field(default=None, max_length=69)
 
     # 时间
     created_at: datetime = Field(default_factory=utc_now, index=True)

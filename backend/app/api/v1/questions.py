@@ -5,6 +5,7 @@ import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import update
 from sqlmodel import Session, func, select
 
 from app.core.database import get_session
@@ -24,6 +25,7 @@ from app.models.user import User
 from app.schemas.common import IdResponse, OkResponse
 from app.schemas.media import QuestionMediaAssociatePayload
 from app.schemas.question import (
+    QuestionApplySuggestions,
     QuestionCreate,
     QuestionKnowledgeInput,
     QuestionKnowledgeSet,
@@ -50,11 +52,15 @@ def compute_question_checksum(stem: str, options: list[str] | None = None) -> st
 def _validate_knowledge_points(
     session: Session, kp_inputs: list[QuestionKnowledgeInput]
 ) -> None:
-    kp_ids = [item.kp_id for item in kp_inputs]
-    if len(kp_ids) != len(set(kp_ids)):
+    kp_ids = {item.kp_id for item in kp_inputs}
+    if len(kp_ids) != len(kp_inputs):
         raise HTTPException(status_code=422, detail="知识点不能重复")
     if sum(item.is_primary for item in kp_inputs) > 1:
         raise HTTPException(status_code=422, detail="最多只能设置一个主知识点")
+    _validate_active_knowledge_point_ids(session, kp_ids)
+
+
+def _validate_active_knowledge_point_ids(session: Session, kp_ids: set[int]) -> None:
     if kp_ids:
         existing_ids = set(
             session.exec(
@@ -64,7 +70,7 @@ def _validate_knowledge_points(
                 )
             ).all()
         )
-        missing = sorted(set(kp_ids) - existing_ids)
+        missing = sorted(kp_ids - existing_ids)
         if missing:
             raise HTTPException(status_code=422, detail=f"知识点不存在或已停用: {missing}")
 
@@ -466,6 +472,76 @@ def update_question(
     )
     session.commit()
     return IdResponse(id=question.id)
+
+
+@router.post("/{question_id}/apply-suggestions", response_model=IdResponse)
+def apply_question_suggestions(
+    question_id: int,
+    payload: QuestionApplySuggestions,
+    request: Request,
+    session: Annotated[Session, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> IdResponse:
+    """应用教师确认的建议，只追加尚未关联的标签与知识点。"""
+    # 先取写锁再读取当前标签与关联，避免并发追加丢失或重复。
+    session.exec(
+        update(Question)
+        .where(Question.id == question_id, Question.is_active.is_(True))
+        .values(updated_at=Question.updated_at)
+    )
+    question = session.get(Question, question_id)
+    if question is None or not question.is_active:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="题目不存在")
+
+    kp_ids = set(payload.knowledge_point_ids or ())
+    _validate_active_knowledge_point_ids(session, kp_ids)
+
+    changes: dict[str, object] = {}
+    if payload.question_type is not None and payload.question_type != question.question_type:
+        question.question_type = payload.question_type
+        changes["question_type"] = payload.question_type.value
+    if payload.difficulty is not None and payload.difficulty != question.difficulty:
+        question.difficulty = payload.difficulty
+        changes["difficulty"] = payload.difficulty
+
+    if payload.tags:
+        existing_tags = question.tags or []
+        seen = {tag.strip() for tag in existing_tags}
+        added_tags = []
+        for tag in payload.tags:
+            if tag not in seen:
+                seen.add(tag)
+                added_tags.append(tag)
+        if added_tags:
+            question.tags = existing_tags + added_tags
+            changes["added_tags"] = added_tags
+
+    if kp_ids:
+        existing_kp_ids = session.exec(
+            select(QuestionKnowledge.knowledge_point_id).where(
+                QuestionKnowledge.question_id == question_id,
+                QuestionKnowledge.knowledge_point_id.in_(kp_ids),
+            )
+        )
+        added_kp_ids = sorted(kp_ids.difference(existing_kp_ids))
+        for kp_id in added_kp_ids:
+            session.add(QuestionKnowledge(question_id=question_id, knowledge_point_id=kp_id))
+        if added_kp_ids:
+            changes["added_knowledge_point_ids"] = added_kp_ids
+
+    if changes:
+        question.updated_at = utc_now()
+        add_audit_event(
+            session,
+            action="apply_suggestions",
+            resource_type="question",
+            actor=current_user,
+            resource_id=question_id,
+            changes=changes,
+            request=request,
+        )
+    session.commit()
+    return IdResponse(id=question_id)
 
 
 @router.delete("/{question_id}", response_model=OkResponse)

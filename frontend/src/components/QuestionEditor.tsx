@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import { http } from "@/lib/api";
+import { api, http } from "@/lib/api";
 import {
   Badge,
   Button,
@@ -38,6 +38,7 @@ interface Props {
 interface KpPick {
   id: number;
   name: string;
+  code?: string | null;
   path: string;
 }
 
@@ -45,16 +46,115 @@ interface KpPick {
 function flattenKps(nodes: KnowledgePoint[], prefix = "", out: KpPick[] = []): KpPick[] {
   for (const n of nodes) {
     const path = prefix ? `${prefix} / ${n.name}` : n.name;
-    out.push({ id: n.id, name: n.name, path });
+    out.push({ id: n.id, name: n.name.trim(), code: n.code, path });
     if (n.children?.length) flattenKps(n.children, path, out);
   }
   return out;
 }
 
-function sleep(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, ms);
-  return promise;
+type KnowledgeLink = NonNullable<QuestionDetail["knowledge_points"]>[number];
+
+interface TagSuggestions {
+  question_type?: QuestionType;
+  difficulty?: number;
+  tags: string[];
+  knowledge_points: string[];
+}
+
+interface SuggestionSelection {
+  question_type?: QuestionType;
+  difficulty?: number;
+  tags?: string[];
+  knowledge_point_ids?: number[];
+}
+
+function appendTags(current: string[], additions: string[]): string[] {
+  const seen = new Set(current.map((tag) => tag.trim()));
+  const fresh = additions.filter((tag) => {
+    if (seen.has(tag)) return false;
+    seen.add(tag);
+    return true;
+  });
+  return fresh.length ? [...current, ...fresh] : current;
+}
+
+function parseSuggestions(result: unknown): TagSuggestions {
+  if (!result || typeof result !== "object") throw new Error("未收到有效的 AI 打标建议");
+  const { question_type, difficulty, tags, knowledge_points, error } = result as Record<string, unknown>;
+  if (typeof error === "string" && error) throw new Error(error);
+  const names = (value: unknown) => {
+    const seen = new Set<string>();
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item !== "string") continue;
+        const name = item.trim();
+        if (name) seen.add(name);
+      }
+    }
+    return [...seen];
+  };
+  const type = typeof question_type === "string" && Object.hasOwn(QUESTION_TYPE_LABEL, question_type)
+    ? question_type as QuestionType
+    : undefined;
+  const level = typeof difficulty === "number" && Object.hasOwn(DIFFICULTY_LABEL, difficulty)
+    ? difficulty
+    : undefined;
+  return { question_type: type, difficulty: level, tags: names(tags), knowledge_points: names(knowledge_points) };
+}
+
+const NEW_KNOWLEDGE_LINK = { is_primary: false, weight: 1 } as const;
+
+function knowledgeLabel(kp: KpPick): string {
+  return `${kp.path}（${kp.code || `#${kp.id}`}）`;
+}
+
+function KnowledgeSuggestion({
+  name, points, linked, value, onChange,
+}: {
+  name: string;
+  points: KpPick[];
+  linked: number[];
+  value?: number;
+  onChange: (id: number | undefined) => void;
+}) {
+  const [search, setSearch] = React.useState("");
+  const matches = points.filter((kp) => kp.name === name);
+  if (matches.length === 1) {
+    const kp = matches[0];
+    const alreadyLinked = linked.includes(kp.id);
+    return (
+      <label className="flex items-start gap-2">
+        <input type="checkbox" checked={value === kp.id} disabled={alreadyLinked}
+          onChange={(e) => onChange(e.target.checked ? kp.id : undefined)} />
+        <span>{knowledgeLabel(kp)}{alreadyLinked && " · 已关联"}</span>
+      </label>
+    );
+  }
+
+  const query = search.trim().toLowerCase();
+  const candidates = query
+    ? points.filter((kp) => knowledgeLabel(kp).toLowerCase().includes(query))
+    : matches.length ? matches : points;
+  // Keep the selection visible while changing the search text.
+  const chosen = value === undefined ? undefined : points.find((kp) => kp.id === value);
+  const choices = chosen && !candidates.includes(chosen) ? [chosen, ...candidates] : candidates;
+  return (
+    <div className="space-y-1 rounded-md border border-border p-2">
+      <p><strong>{name}</strong> · {matches.length ? "有同名知识点" : "未精确匹配"}，请人工选择或跳过</p>
+      <Input aria-label={`搜索「${name}」对应知识点`} placeholder="按名称、路径或编码搜索"
+        value={search} onChange={(e) => setSearch(e.target.value)} disabled={points.length === 0} />
+      <Select aria-label={`为「${name}」选择正式知识点`} value={value ?? ""}
+        onChange={(e) => onChange(e.target.value ? Number(e.target.value) : undefined)}
+        disabled={points.length === 0}>
+        <option value="">{choices.length ? "不关联" : "未找到可选知识点"}</option>
+        {choices.map((kp) => (
+          <option key={kp.id} value={kp.id} disabled={linked.includes(kp.id)}>
+            {knowledgeLabel(kp)}{linked.includes(kp.id) ? " · 已关联" : ""}
+          </option>
+        ))}
+      </Select>
+    </div>
+  );
 }
 
 const RULE_TYPE_LABEL: Record<string, string> = {
@@ -82,7 +182,9 @@ export function QuestionEditor({ initial }: Props) {
   );
   const [answer, setAnswer] = React.useState(initial?.answer ?? "");
   const [analysis, setAnalysis] = React.useState(initial?.analysis ?? "");
-  const [tagsText, setTagsText] = React.useState((initial?.tags ?? []).join(", "));
+  const [tags, setTags] = React.useState(initial?.tags ?? []);
+  const [tagInput, setTagInput] = React.useState("");
+  const pendingTags = tagInput.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
   const [isVerified, setIsVerified] = React.useState(initial?.is_verified ?? false);
 
   // 小问（复合题）
@@ -133,15 +235,28 @@ export function QuestionEditor({ initial }: Props) {
   // 知识点
   const [kpList, setKpList] = React.useState<KpPick[]>([]);
   const [kpKeyword, setKpKeyword] = React.useState("");
-  const [selectedKps, setSelectedKps] = React.useState<number[]>(
-    initial?.knowledge_points?.map((k) => k.kp_id) ?? [],
-  );
-  const [primaryKp, setPrimaryKp] = React.useState<number | null>(
-    initial?.knowledge_points?.find((k) => k.is_primary)?.kp_id ?? null,
-  );
+  const [selectedKps, setSelectedKps] = React.useState<KnowledgeLink[]>(initial?.knowledge_points ?? []);
+  const primaryKp = selectedKps.find((kp) => kp.is_primary)?.kp_id;
+
+  const [saved, setSaved] = React.useState({
+    qtype,
+    difficulty,
+    tags,
+    knowledgeIds: selectedKps.map((kp) => kp.kp_id),
+  });
 
   const [saving, setSaving] = React.useState(false);
   const [task, setTask] = React.useState<LlmTaskStatus | null>(null);
+  const [checking, setChecking] = React.useState(false);
+  const [tagError, setTagError] = React.useState("");
+  const tagOperation = React.useRef<AbortController | null>(null);
+  const [suggestions, setSuggestions] = React.useState<TagSuggestions | null>(null);
+  const [selection, setSelection] = React.useState<SuggestionSelection>({});
+  const [pointSelection, setPointSelection] = React.useState(() => new Map<string, number>());
+  const [applying, setApplying] = React.useState(false);
+  const [applyError, setApplyError] = React.useState("");
+
+  React.useEffect(() => () => tagOperation.current?.abort(), []);
 
   // 加载知识点树
   React.useEffect(() => {
@@ -158,41 +273,108 @@ export function QuestionEditor({ initial }: Props) {
 
   const needOptions = qtype === "choice_single" || qtype === "choice_multi";
 
-  async function pollTask(taskId: number): Promise<LlmTaskStatus> {
-    for (let i = 0; i < 120; i++) {
-      const s = await http.get<LlmTaskStatus>(`/api/v1/llm/tasks/${taskId}`);
-      setTask(s);
-      if (s.status === "success" || s.status === "failed") return s;
-      await sleep(1200);
+  async function onAutoTag() {
+    if (!initial?.id || tagOperation.current) return;
+    if (!stem.trim()) {
+      setTagError("请先填写题干");
+      return;
     }
-    throw new Error("任务超时");
+    const operation = new AbortController();
+    tagOperation.current = operation;
+    setChecking(true);
+    setTagError("");
+    setApplyError("");
+    setSuggestions(null);
+    setSelection({});
+    setPointSelection(new Map());
+    try {
+      const { task_id } = await http.post<{ task_id: number }>("/api/v1/llm/tag", {
+        stem,
+        options: needOptions ? options.filter((option) => option.trim()) : null,
+        answer,
+        question_id: initial.id,
+      });
+      const deadline = Date.now() + 7 * 60_000;
+      while (!operation.signal.aborted && Date.now() < deadline) {
+        const status = await api<LlmTaskStatus>(`/api/v1/llm/tasks/${task_id}`, { signal: operation.signal });
+        if (operation.signal.aborted) return;
+        setTask(status);
+        if (status.status === "failed" || status.status === "cancelled") {
+          throw new Error(status.error_message || (status.status === "cancelled" ? "打标任务已取消" : "打标失败"));
+        }
+        if (status.status === "success" || status.status === "partial_success") {
+          const result = parseSuggestions(status.result);
+          if (result.question_type === undefined && result.difficulty === undefined &&
+              !result.tags.length && !result.knowledge_points.length) {
+            show("AI 未返回可确认的打标建议", "info");
+          } else {
+            setSuggestions(result);
+          }
+          return;
+        }
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 1200);
+        await promise;
+      }
+      if (!operation.signal.aborted) throw new Error("等待打标任务超时");
+    } catch (e) {
+      if (!operation.signal.aborted) setTagError(e instanceof Error ? e.message : "打标失败");
+    } finally {
+      tagOperation.current = null;
+      if (!operation.signal.aborted) {
+        setTask(null);
+        setChecking(false);
+      }
+    }
   }
 
-  async function onAutoTag() {
-    if (!stem.trim()) return show("请先填写题干", "error");
+  const selectedPointIds = [...new Set(pointSelection.values())];
+  const hasSelection = selection.question_type !== undefined || selection.difficulty !== undefined ||
+    Boolean(selection.tags?.length || selectedPointIds.length);
+  const keepTypeDraft = selection.question_type !== undefined && qtype !== saved.qtype && qtype !== selection.question_type;
+  const keepDifficultyDraft = selection.difficulty !== undefined &&
+    difficulty !== saved.difficulty && difficulty !== selection.difficulty;
+
+  async function applySuggestions() {
+    if (!initial?.id || !hasSelection) return;
+    setApplying(true);
+    setApplyError("");
     try {
-      const r = await http.post<{ task_id: number }>("/api/v1/llm/tag", {
-        stem,
-        options: needOptions ? options.filter(Boolean) : null,
-        answer,
-        question_id: initial?.id ?? null,
-      });
-      show("AI 打标任务已提交", "info");
-      const s = await pollTask(r.task_id);
-      if (s.status === "failed") {
-        show(s.error_message || "打标失败", "error");
-        return;
+      const payload = { ...selection };
+      if (!payload.tags?.length) delete payload.tags;
+      if (selectedPointIds.length) payload.knowledge_point_ids = selectedPointIds;
+      await http.post(`/api/v1/questions/${initial.id}/apply-suggestions`, payload);
+
+      const suggestedType = payload.question_type;
+      const suggestedDifficulty = payload.difficulty;
+      if (suggestedType !== undefined && !keepTypeDraft) setQtype(suggestedType);
+      if (suggestedDifficulty !== undefined && !keepDifficultyDraft) setDifficulty(suggestedDifficulty);
+      if (payload.tags) {
+        const additions = payload.tags;
+        setTags((current) => appendTags(current, additions));
       }
-      const res = (s.result ?? {}) as Record<string, unknown>;
-      const t = res.question_type as QuestionType | undefined;
-      const d = res.difficulty as number | string | undefined;
-      if (t && t in QUESTION_TYPE_LABEL) setQtype(t);
-      if (d !== undefined) setDifficulty(Number(d));
-      show("AI 打标完成，请人工确认后保存", "success");
+      if (selectedPointIds.length) {
+        setSelectedKps((current) => {
+          const ids = new Set(current.map((kp) => kp.kp_id));
+          const additions = selectedPointIds.filter((id) => !ids.has(id));
+          return additions.length ? [...current, ...additions.map((kp_id) => ({ kp_id, ...NEW_KNOWLEDGE_LINK }))] : current;
+        });
+      }
+      setSaved((current) => ({
+        qtype: suggestedType ?? current.qtype,
+        difficulty: suggestedDifficulty ?? current.difficulty,
+        tags: payload.tags ? appendTags(current.tags, payload.tags) : current.tags,
+        knowledgeIds: [...new Set([...current.knowledgeIds, ...selectedPointIds])],
+      }));
+      setSelection({});
+      setPointSelection(new Map());
+      show(keepTypeDraft || keepDifficultyDraft
+        ? "已保存 AI 建议；保留了手工草稿，普通保存会使用表单值。"
+        : "已保存勾选的 AI 建议，其他草稿未提交。", "success");
     } catch (e) {
-      show(e instanceof Error ? e.message : "打标失败", "error");
+      setApplyError(e instanceof Error ? e.message : "应用打标建议失败");
     } finally {
-      setTask(null);
+      setApplying(false);
     }
   }
 
@@ -238,10 +420,7 @@ export function QuestionEditor({ initial }: Props) {
         options: needOptions ? options.filter((o) => o.trim()) : null,
         answer,
         analysis,
-        tags: tagsText
-          .split(/[,，]/)
-          .map((s) => s.trim())
-          .filter(Boolean),
+        tags: appendTags(tags, pendingTags),
         is_verified: isVerified,
         sub_questions: subs.map((s, idx) => ({
           label: s.label || `(${idx + 1})`,
@@ -257,11 +436,7 @@ export function QuestionEditor({ initial }: Props) {
           is_primary: a.is_primary,
           match_rule: a.match_rule,
         })),
-        knowledge_points: selectedKps.map((id) => ({
-          kp_id: id,
-          is_primary: id === primaryKp,
-          weight: 1.0,
-        })),
+        knowledge_points: selectedKps,
         media_items: mediaItems.map((m, idx) => ({
           media_id: m.media_id,
           usage_type: m.usage_type,
@@ -278,6 +453,11 @@ export function QuestionEditor({ initial }: Props) {
         const r = await http.post<{ id: number }>("/api/v1/questions/", payload);
         qid = r.id;
       }
+      setTags(payload.tags);
+      setTagInput("");
+      setSaved({ qtype, difficulty, tags: payload.tags, knowledgeIds: selectedKps.map((kp) => kp.kp_id) });
+      setSelection({});
+      setPointSelection(new Map());
 
       show("单事务聚合保存成功", "success");
       if (goList) router.push("/questions");
@@ -312,11 +492,92 @@ export function QuestionEditor({ initial }: Props) {
                 />
                 标记为已校对
               </label>
-              <Button variant="outline" size="sm" onClick={onAutoTag}>
-                AI 自动打标
-              </Button>
+              {isEdit ? (
+                <Button variant="outline" size="sm" onClick={onAutoTag} disabled={checking || applying || saving}>
+                  {checking ? "正在生成 AI 建议…" : "获取 AI 打标建议"}
+                </Button>
+              ) : (
+                <span className="text-xs text-muted-foreground">保存题目后可获取 AI 打标建议</span>
+              )}
             </div>
           </CardHeader>
+          {checking && (
+            <CardContent className="space-y-1 text-sm" role="status">
+              <p>{task?.progress_message || "正在等待 AI 分析…"}</p>
+              {task && <Progress value={task.progress} />}
+            </CardContent>
+          )}
+          {tagError && (
+            <CardContent role="alert" className="text-sm text-red-700">{tagError}</CardContent>
+          )}
+          {suggestions && (
+            <CardContent className="space-y-3">
+              <fieldset aria-label="AI 打标建议" className="space-y-3 rounded-md border border-border p-3 text-sm"
+                disabled={applying || saving}>
+                <legend className="px-1 font-medium">确认 AI 打标建议</legend>
+                <p className="text-muted-foreground">仅保存你勾选或选择的建议，不会提交其他表单草稿。标签与知识点只追加，不会移除已有项。</p>
+                {suggestions.question_type !== undefined && (
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={selection.question_type !== undefined}
+                      disabled={saved.qtype === suggestions.question_type}
+                      onChange={(e) => setSelection({ ...selection, question_type: e.target.checked ? suggestions.question_type : undefined })} />
+                    题型：{QUESTION_TYPE_LABEL[suggestions.question_type]}（已保存：{QUESTION_TYPE_LABEL[saved.qtype]}）
+                  </label>
+                )}
+                {suggestions.difficulty !== undefined && (
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={selection.difficulty !== undefined}
+                      disabled={saved.difficulty === suggestions.difficulty}
+                      onChange={(e) => setSelection({ ...selection, difficulty: e.target.checked ? suggestions.difficulty : undefined })} />
+                    难度：{DIFFICULTY_LABEL[suggestions.difficulty]}（已保存：{DIFFICULTY_LABEL[saved.difficulty]}）
+                  </label>
+                )}
+                {suggestions.tags.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="font-medium">标签建议</p>
+                    {suggestions.tags.map((tag) => {
+                      const exists = saved.tags.some((savedTag) => savedTag.trim() === tag);
+                      return (
+                        <label key={tag} className="flex items-center gap-2">
+                          <input type="checkbox" checked={selection.tags?.includes(tag) ?? false} disabled={exists}
+                            onChange={(e) => setSelection({
+                              ...selection,
+                              tags: e.target.checked ? [...(selection.tags ?? []), tag] : selection.tags?.filter((item) => item !== tag),
+                            })} />
+                          {tag}{exists && " · 已有标签"}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+                {suggestions.knowledge_points.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="font-medium">知识点建议</p>
+                    {suggestions.knowledge_points.map((name) => (
+                      <KnowledgeSuggestion key={name} name={name} points={kpList} linked={saved.knowledgeIds}
+                        value={pointSelection.get(name)}
+                        onChange={(id) => setPointSelection((current) => {
+                          const next = new Map(current);
+                          if (id === undefined) next.delete(name);
+                          else next.set(name, id);
+                          return next;
+                        })} />
+                    ))}
+                  </div>
+                )}
+                {(keepTypeDraft || keepDifficultyDraft) && (
+                  <p className="text-muted-foreground">已选的题型或难度有手工草稿。应用后草稿仍保留，普通保存会使用表单值。</p>
+                )}
+                {applyError && <p role="alert" className="text-red-700">{applyError}</p>}
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" onClick={applySuggestions} disabled={!hasSelection}>
+                    {applying ? "正在应用建议…" : "应用已选建议"}
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => setSuggestions(null)}>关闭建议</Button>
+                </div>
+              </fieldset>
+            </CardContent>
+          )}
           <CardContent className="space-y-4">
             <div>
               <Label>题干（支持 LaTeX：$x^2$ 行内，$$...$$ 独立成行）</Label>
@@ -334,8 +595,9 @@ export function QuestionEditor({ initial }: Props) {
 
             <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
               <div>
-                <Label>题型</Label>
-                <Select value={qtype} onChange={(e) => setQtype(e.target.value as QuestionType)}>
+                <Label htmlFor="editor-question-type">题型</Label>
+                <Select id="editor-question-type" value={qtype} disabled={applying}
+                  onChange={(e) => setQtype(e.target.value as QuestionType)}>
                   {Object.entries(QUESTION_TYPE_LABEL).map(([v, l]) => (
                     <option key={v} value={v}>
                       {l}
@@ -344,8 +606,9 @@ export function QuestionEditor({ initial }: Props) {
                 </Select>
               </div>
               <div>
-                <Label>难度</Label>
-                <Select value={difficulty} onChange={(e) => setDifficulty(Number(e.target.value))}>
+                <Label htmlFor="editor-difficulty">难度</Label>
+                <Select id="editor-difficulty" value={difficulty} disabled={applying}
+                  onChange={(e) => setDifficulty(Number(e.target.value))}>
                   {[1, 2, 3, 4, 5].map((d) => (
                     <option key={d} value={d}>
                       {DIFFICULTY_LABEL[d]}
@@ -362,9 +625,33 @@ export function QuestionEditor({ initial }: Props) {
                   onChange={(e) => setTotalScore(Number(e.target.value))}
                 />
               </div>
-              <div>
-                <Label>标签（逗号分隔）</Label>
-                <Input value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="期中,易错" />
+              <div className="col-span-2 md:col-span-4">
+                <Label htmlFor="editor-tags">标签（逗号分隔）</Label>
+                {tags.length > 0 && (
+                  <div className="my-1 flex flex-wrap gap-1">
+                    {tags.map((tag, index) => (
+                      <Badge key={index}>
+                        {tag}
+                        <button type="button" className="ml-1 px-1" aria-label={`移除标签 ${tag}`} disabled={applying || saving}
+                          onClick={() => setTags((current) => current.filter((_, i) => i !== index))}>×</button>
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <Input id="editor-tags" value={tagInput} disabled={saving} onChange={(e) => setTagInput(e.target.value)}
+                    placeholder="期中,易错"
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter" || e.nativeEvent.isComposing || applying || !pendingTags.length) return;
+                      e.preventDefault();
+                      setTags((current) => appendTags(current, pendingTags));
+                      setTagInput("");
+                    }} />
+                  <Button variant="outline" disabled={applying || saving || !pendingTags.length} onClick={() => {
+                    setTags((current) => appendTags(current, pendingTags));
+                    setTagInput("");
+                  }}>添加标签</Button>
+                </div>
               </div>
             </div>
 
@@ -782,38 +1069,33 @@ export function QuestionEditor({ initial }: Props) {
                 <p className="p-2 text-sm text-muted-foreground">未找到知识点，请先到「知识点」页导入</p>
               )}
               {filteredKps.map((k) => {
-                const checked = selectedKps.includes(k.id);
+                const checked = selectedKps.some((kp) => kp.kp_id === k.id);
                 return (
                   <div key={k.id} className="flex items-center gap-2 rounded px-1 py-1 hover:bg-accent/50">
-                    <input
-                      type="checkbox"
-                      className="h-4 w-4 cursor-pointer"
-                      checked={checked}
-                      onChange={(e) => {
-                        if (e.target.checked) setSelectedKps([...selectedKps, k.id]);
-                        else {
-                          setSelectedKps(selectedKps.filter((x) => x !== k.id));
-                          if (primaryKp === k.id) setPrimaryKp(null);
-                        }
-                      }}
-                    />
-                    <span
-                      className="flex-1 cursor-pointer text-sm"
-                      onClick={() => {
-                        setSelectedKps(
-                          checked ? selectedKps.filter((x) => x !== k.id) : [...selectedKps, k.id],
-                        );
-                      }}
-                    >
+                    <label className="flex flex-1 cursor-pointer items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="h-4 w-4 cursor-pointer"
+                        checked={checked}
+                        disabled={applying}
+                        onChange={(e) => {
+                          const add = e.target.checked;
+                          setSelectedKps((current) => add ? [...current, { kp_id: k.id, ...NEW_KNOWLEDGE_LINK }]
+                            : current.filter((kp) => kp.kp_id !== k.id));
+                        }}
+                      />
                       {k.path}
-                    </span>
+                    </label>
                     {checked && (
                       <button
                         className={
                           "rounded px-1.5 py-0.5 text-xs " +
                           (primaryKp === k.id ? "bg-blue-600 text-white" : "bg-muted")
                         }
-                        onClick={() => setPrimaryKp(primaryKp === k.id ? null : k.id)}
+                        onClick={() => setSelectedKps((current) => current.map((kp) => ({
+                          ...kp, is_primary: kp.kp_id === k.id && !kp.is_primary,
+                        })))}
+                        disabled={applying}
                         title="设为主知识点"
                       >
                         主
@@ -831,10 +1113,10 @@ export function QuestionEditor({ initial }: Props) {
 
         <Card>
           <CardContent className="space-y-2 pt-6">
-            <Button className="w-full" onClick={() => save(false)} disabled={saving}>
+            <Button className="w-full" onClick={() => save(false)} disabled={saving || applying}>
               {saving ? "单事务保存中..." : "保存"}
             </Button>
-            <Button variant="outline" className="w-full" onClick={() => save(true)} disabled={saving}>
+            <Button variant="outline" className="w-full" onClick={() => save(true)} disabled={saving || applying}>
               保存并返回列表
             </Button>
             <Button variant="ghost" className="w-full" onClick={() => router.push("/questions")}>
@@ -842,26 +1124,6 @@ export function QuestionEditor({ initial }: Props) {
             </Button>
           </CardContent>
         </Card>
-
-        {task && (
-          <Card>
-            <CardContent className="space-y-2 pt-6">
-              <div className="flex items-center justify-between text-sm">
-                <Badge tone={task.status === "failed" ? "danger" : "info"}>
-                  {task.status === "pending" && "排队中"}
-                  {task.status === "running" && "处理中"}
-                  {task.status === "success" && "已完成"}
-                  {task.status === "failed" && "失败"}
-                </Badge>
-                <span className="text-muted-foreground">{task.progress}%</span>
-              </div>
-              <Progress value={task.progress} />
-              {task.progress_message && (
-                <p className="text-xs text-muted-foreground">{task.progress_message}</p>
-              )}
-            </CardContent>
-          </Card>
-        )}
       </div>
 
       {node}

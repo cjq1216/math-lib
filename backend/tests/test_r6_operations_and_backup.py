@@ -11,15 +11,25 @@
 8. CLI 备份与清理命令执行。
 """
 
+import json
+import os
 import sqlite3
+import subprocess
+import sys
 import uuid
+import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
+from app.core.config import settings
 from app.core.logging_sanitizer import sanitize_sensitive_data
+from app.core.storage_lock import StorageBusyError, restore_state_path, storage_lock
+from app.main import app
 from app.models.audit_log import AuditLog
 from app.services.backup_service import (
     cleanup_old_backups,
@@ -282,6 +292,8 @@ def test_disaster_recovery_drill(tmp_path: Path):
     conn.close()
 
     img_file.unlink()
+    stale_media = media_dir / "created_after_backup.png"
+    stale_media.write_bytes(b"not in the archive")
     assert not img_file.exists()
 
     # 验证故障已被注入
@@ -313,6 +325,7 @@ def test_disaster_recovery_drill(tmp_path: Path):
     # 验证媒体文件已还原
     assert img_file.exists()
     assert img_file.read_text(encoding="utf-8") == "<svg>triangle</svg>"
+    assert not stale_media.exists()
 
     # 验证恢复前快照文件存在且包含篡改态
     pre_bak_path = db_file.parent / restore_res.pre_restore_backup
@@ -324,12 +337,208 @@ def test_disaster_recovery_drill(tmp_path: Path):
     conn_pre.close()
 
 
+@pytest.mark.parametrize("reference", ["resource", "frozen", "legacy-inline"])
+def test_backup_does_not_publish_when_snapshot_references_missing_media(tmp_path, reference):
+    db = tmp_path / "live.db"
+    backups = tmp_path / "backups"
+    media = tmp_path / "media"
+    with closing(sqlite3.connect(db)) as conn:
+        if reference == "legacy-inline":
+            conn.execute("CREATE TABLE paper_questions (options_snapshot TEXT)")
+            conn.execute("INSERT INTO paper_questions VALUES (?)",
+                         (json.dumps(["![](/static/missing%20%E5%9B%BE.svg)"]),))
+        else:
+            table = "media_resource" if reference == "resource" else "paper_question_media"
+            conn.execute(f"CREATE TABLE {table} (storage_path TEXT)")
+            conn.execute(f"INSERT INTO {table} VALUES (?)", ("missing 图.svg",))
+        conn.commit()
+
+    with pytest.raises(ValueError, match="missing 图.svg"):
+        create_backup(backup_dir=backups, media_root=media, custom_db_path=db)
+    assert not any(backups.iterdir())
+
+
+def test_backup_does_not_publish_after_media_read_failure(tmp_path, monkeypatch):
+    db = tmp_path / "live.db"
+    backups = tmp_path / "backups"
+    media = tmp_path / "media"
+    media.mkdir()
+    image = media / "diagram.svg"
+    image.write_bytes(b"diagram")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE media_resource (storage_path TEXT)")
+        conn.execute("INSERT INTO media_resource VALUES (?)", (image.name,))
+        conn.commit()
+    original_open = Path.open
+
+    def open_file(path, *args, **kwargs):
+        if path == image:
+            raise PermissionError("image cannot be read")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    with pytest.raises(PermissionError, match="image cannot be read"):
+        create_backup(backup_dir=backups, media_root=media, custom_db_path=db)
+    assert not any(backups.iterdir())
+
+
+@pytest.fixture
+def recovery_case(tmp_path):
+    db = tmp_path / "live.db"
+    media = tmp_path / "media"
+    backups = tmp_path / "backups"
+    media.mkdir()
+    image = media / "diagram.svg"
+    image.write_bytes(b"backup image")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE paper_question_media (storage_path TEXT)")
+        conn.execute("INSERT INTO paper_question_media VALUES (?)", (image.name,))
+        conn.commit()
+    backup = create_backup(backup_dir=backups, media_root=media, custom_db_path=db)
+    image.write_bytes(b"live diagram")
+    (media / "new.svg").write_bytes(b"live-only file")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO paper_question_media VALUES ('new.svg')")
+        conn.commit()
+    return backups / backup.filename, db, media
+
+
+def _storage_contents(db, media):
+    return db.read_bytes(), {file.name: file.read_bytes() for file in media.iterdir()}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("repacked-image", "媒体大小或 SHA256"),
+        ("legacy-missing-reference", "缺少数据库引用"),
+        ("legacy-missing-checksum", "数据库清单缺失"),
+        ("unsafe-path", "非法的媒体路径"),
+    ],
+)
+def test_restore_rejects_incomplete_or_unsafe_archives(recovery_case, scenario, error):
+    backup, db, media = recovery_case
+    before = _storage_contents(db, media)
+    invalid = backup.with_name("invalid.zip")
+    with zipfile.ZipFile(backup) as source, zipfile.ZipFile(invalid, "w") as dest:
+        manifest = json.loads(source.read("manifest.json"))
+        dest.writestr("database.db", source.read("database.db"))
+        if scenario.startswith("legacy"):
+            del manifest["format_version"]
+            del manifest["media_files"]
+        if scenario == "legacy-missing-reference":
+            manifest.update(media_file_count=0, media_total_bytes=0)
+        elif scenario == "legacy-missing-checksum":
+            del manifest["database_sha256"]
+            dest.writestr("media/diagram.svg", source.read("media/diagram.svg"))
+        elif scenario == "unsafe-path":
+            dest.writestr("media/../escaped.svg", source.read("media/diagram.svg"))
+        else:
+            # A new ZIP CRC cannot substitute for the original file's SHA256.
+            dest.writestr("media/diagram.svg", b"repack image")
+        dest.writestr("manifest.json", json.dumps(manifest))
+
+    with pytest.raises(ValueError, match=error):
+        restore_from_backup(invalid, target_db_path=db, target_media_root=media)
+    assert _storage_contents(db, media) == before
+
+
+def test_restore_accepts_complete_legacy_archive(recovery_case):
+    backup, db, media = recovery_case
+    legacy = backup.with_name("legacy.zip")
+    with zipfile.ZipFile(backup) as source, zipfile.ZipFile(legacy, "w") as dest:
+        manifest = json.loads(source.read("manifest.json"))
+        del manifest["format_version"]
+        del manifest["media_files"]
+        for filename in ("database.db", "media/diagram.svg"):
+            dest.writestr(filename, source.read(filename))
+        dest.writestr("manifest.json", json.dumps(manifest))
+
+    restore_from_backup(legacy, target_db_path=db, target_media_root=media)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT storage_path FROM paper_question_media").fetchall() == [("diagram.svg",)]
+    assert {f.name: f.read_bytes() for f in media.iterdir()} == {"diagram.svg": b"backup image"}
+
+
+@pytest.mark.parametrize(("name", "error"), [("new.db", OSError), ("new", KeyboardInterrupt)])
+def test_restore_switch_failure_keeps_original_database_and_media(recovery_case, monkeypatch, name, error):
+    backup, db, media = recovery_case
+    before = _storage_contents(db, media)
+    replace = os.replace
+    target = db if name == "new.db" else media
+
+    def fail_switch(source, destination):
+        if Path(source).name == name and destination == target:
+            raise error("interrupted switch")
+        return replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_switch)
+    with pytest.raises(error, match="interrupted switch"):
+        restore_from_backup(backup, target_db_path=db, target_media_root=media)
+    assert _storage_contents(db, media) == before
+    assert not restore_state_path(db).exists()
+    assert not restore_state_path(media).exists()
+
+
+def test_restore_refuses_active_storage(recovery_case):
+    backup, db, media = recovery_case
+    before = _storage_contents(db, media)
+    with storage_lock(db, media), pytest.raises(StorageBusyError, match="正在使用"):
+        restore_from_backup(backup, target_db_path=db, target_media_root=media)
+    assert _storage_contents(db, media) == before
+
+
+def test_restore_process_exit_blocks_startup_until_cli_rollback(recovery_case, monkeypatch):
+    from app.cli.backup import main
+
+    backup, db, media = recovery_case
+    before = _storage_contents(db, media)
+    command = """
+import os
+import sys
+from pathlib import Path
+from app.services.backup_service import restore_from_backup
+
+archive, db, media = map(Path, sys.argv[1:])
+replace = os.replace
+def stop_before_media_switch(source, destination):
+    if destination == media and Path(source).name == "new":
+        os._exit(23)
+    return replace(source, destination)
+os.replace = stop_before_media_switch
+restore_from_backup(archive, target_db_path=db, target_media_root=media)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", command, str(backup), str(db), str(media)],
+        cwd=Path(__file__).resolve().parents[1],
+        timeout=10,
+        check=False,
+    )
+    assert child.returncode == 23
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db.as_posix()}")
+    monkeypatch.setattr(settings, "media_root", str(media))
+    with pytest.raises(StorageBusyError, match="未完成的恢复"), TestClient(app):
+        pytest.fail("service started with an unfinished restore")
+
+    monkeypatch.setattr(sys, "argv", ["backup.py", "recover"])
+    main()
+    assert _storage_contents(db, media) == before
+    assert not restore_state_path(db).exists()
+    assert not restore_state_path(media).exists()
+
+
 # =========================================================================
 # 5. 管理端 API 权限与审计测试 (RBAC)
 # =========================================================================
 
-def test_system_backup_api_rbac_and_audit(client: TestClient, test_engine):
-    """测试备份管理 API 仅允许管理员访问，且记录审计日志"""
+def test_system_backup_api_rbac_and_audit(client: TestClient, test_engine, tmp_path, monkeypatch):
+    """测试在线备份管理、权限和审计，以及恢复入口拒绝覆盖。"""
+    db = tmp_path / "live.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE backup_example (id INTEGER)")
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db.as_posix()}")
+    monkeypatch.setattr(settings, "media_root", str(tmp_path / "media"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
     admin_auth = _register_admin(client)
     admin_headers = _auth_headers(admin_auth)
     teacher_auth = _create_teacher(client, admin_headers)
@@ -375,6 +584,19 @@ def test_system_backup_api_rbac_and_audit(client: TestClient, test_engine):
         json={"filename": filename, "confirm": False},
     )
     assert res_restore_noconfirm.status_code == 400
+    res_restore_online = client.post(
+        "/api/v1/system/restore",
+        headers=admin_headers,
+        json={"filename": filename, "confirm": True},
+    )
+    assert res_restore_online.status_code == 409
+    assert "--confirm" in res_restore_online.json()["detail"]
+    res_restore_teacher = client.post(
+        "/api/v1/system/restore",
+        headers=teacher_headers,
+        json={"filename": filename, "confirm": True},
+    )
+    assert res_restore_teacher.status_code == 403
 
     # 7. 管理员删除备份
     res_del = client.delete(f"/api/v1/system/backups/{filename}", headers=admin_headers)
@@ -391,9 +613,11 @@ def test_system_backup_api_rbac_and_audit(client: TestClient, test_engine):
         assert "delete_backup" in actions
 
 
-def test_backup_cli_execution(monkeypatch, capsys):
+def test_backup_cli_execution(tmp_path, monkeypatch, capsys):
     """测试 CLI 备份、列表与清理指令正常调用"""
     from app.cli.backup import main
+
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
 
     # 1. 执行 list
     monkeypatch.setattr("sys.argv", ["backup.py", "list"])

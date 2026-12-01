@@ -1,5 +1,7 @@
 """LLM 切题、文档解析、打标、批量校对入库与向量检索路由。"""
 
+import json
+from hashlib import sha256
 from typing import Annotated
 
 from fastapi import (
@@ -7,6 +9,7 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     File,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -14,11 +17,15 @@ from fastapi import (
     status,
 )
 from loguru import logger
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from app.core.config import settings
 from app.core.database import SessionLocal, get_session
+from app.core.datetime_utils import utc_now
 from app.core.dependencies import get_current_user
-from app.models.background_task import BackgroundTask, TaskType
+from app.models.background_task import BackgroundTask, TaskStatus, TaskType
 from app.models.knowledge_point import KnowledgePoint
 from app.models.question import (
     Question,
@@ -27,6 +34,7 @@ from app.models.question import (
     QuestionType,
     SubQuestion,
 )
+from app.models.question_embedding import QuestionEmbedding
 from app.models.user import User, UserRole
 from app.schemas.llm import (
     BatchCurateCommitRequest,
@@ -43,6 +51,7 @@ from app.services.audit_service import add_audit_event
 from app.services.doc_extractor import DocumentExtractionError, extract_document_text
 from app.services.llm_service import auto_tag_question, embed_text, split_exam_questions
 from app.services.task_service import (
+    create_task,
     fail_task,
     finish_task,
     schedule_task,
@@ -166,6 +175,7 @@ def split_exam(
     task = schedule_task(
         background_tasks=background_tasks,
         session=session,
+        task_type=TaskType.SPLIT_EXAM,
         created_by=current_user.id,
         func=_do_split_with_progress,
         text=payload.text,
@@ -198,6 +208,7 @@ def tag_question(
     task = schedule_task(
         background_tasks=background_tasks,
         session=session,
+        task_type=TaskType.AUTO_TAG,
         created_by=current_user.id,
         func=_do_tag,
         stem=payload.stem,
@@ -287,6 +298,46 @@ def get_task_status(
     }
 
 
+@router.post("/tasks/{task_id}/retry", response_model=TaskCreateResponse)
+def retry_import_embedding(
+    task_id: int,
+    background_tasks: BackgroundTasks,
+    session: Annotated[Session, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> TaskCreateResponse:
+    """重新处理入库后未生成的向量，不重新提交题目。"""
+    task = session.get(BackgroundTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    _require_task_owner(task, current_user)
+    if task.task_type != TaskType.EMBED_IMPORTED_QUESTIONS:
+        raise HTTPException(status_code=409, detail="该任务不支持重试")
+
+    queued_id = session.exec(
+        update(BackgroundTask)
+        .where(
+            BackgroundTask.id == task_id,
+            BackgroundTask.status.in_([TaskStatus.FAILED, TaskStatus.PARTIAL_SUCCESS]),
+        )
+        .values(
+            status=TaskStatus.PENDING,
+            started_at=None,
+            finished_at=None,
+            progress=0,
+            progress_message=None,
+            result=None,
+            error_message=None,
+            error_traceback=None,
+        )
+        .returning(BackgroundTask.id)
+    ).scalar_one_or_none()
+    if queued_id is None:
+        raise HTTPException(status_code=409, detail="任务不在可重试状态")
+    session.commit()
+    background_tasks.add_task(run_import_embedding, task_id)
+    return TaskCreateResponse(task_id=task_id, status=TaskStatus.PENDING)
+
+
 @router.get("/tasks", response_model=list[TaskSummary])
 def list_tasks(
     session: Annotated[Session, Depends(get_session)],
@@ -312,14 +363,53 @@ def list_tasks(
 
 
 @router.post("/commit-drafts", response_model=BatchCurateCommitResponse)
-async def commit_split_drafts(
+def commit_split_drafts(
+    background_tasks: BackgroundTasks,
     payload: BatchCurateCommitRequest,
     request: Request,
     session: Annotated[Session, Depends(get_session)],
     current_user: Annotated[User, Depends(get_current_user)],
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128)] = None,
 ) -> BatchCurateCommitResponse:
-    """人工校对后一键批量将切题草稿存入正式题库（R3聚合入库与向量持久化闭环）。"""
+    """批量入库与向量任务使用同一事务；重复提交返回原来的题目和任务。"""
     from app.api.v1.questions import compute_question_checksum
+
+    encoded_payload = json.dumps(
+        payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    ).encode()
+    request_hash = sha256(encoded_payload).hexdigest()
+    key = f"body:{request_hash}" if idempotency_key is None else f"key:{sha256(idempotency_key.encode()).hexdigest()}"
+
+    # 唯一索引在创建题目之前取得本批次的写入权，避免并发重试重复入库。
+    owner_id = current_user.id
+    try:
+        task = create_task(
+            session,
+            TaskType.EMBED_IMPORTED_QUESTIONS,
+            payload={"request_hash": request_hash},
+            created_by=owner_id,
+            idempotency_key=key,
+        )
+    except IntegrityError:
+        session.rollback()
+        task = session.exec(
+            select(BackgroundTask).where(
+                BackgroundTask.created_by == owner_id,
+                BackgroundTask.idempotency_key == key,
+            )
+        ).one_or_none()
+        if task is None:
+            raise
+        if task.payload["request_hash"] != request_hash:
+            raise HTTPException(status_code=409, detail="此批次已提交，不能使用同一提交标识更改内容") from None
+        if task.status == TaskStatus.PENDING:
+            background_tasks.add_task(run_import_embedding, task.id)
+        ids = task.payload["question_ids"]
+        return BatchCurateCommitResponse(
+            created_count=len(ids),
+            question_ids=ids,
+            embedding_task_id=task.id,
+        )
 
     created_ids: list[int] = []
 
@@ -346,7 +436,7 @@ async def commit_split_drafts(
             checksum=checksum,
             is_active=True,
             is_verified=True,  # 人工校对入库直接标记为已校对
-            created_by=current_user.id,
+            created_by=owner_id,
         )
         session.add(question)
         session.flush()
@@ -379,56 +469,41 @@ async def commit_split_drafts(
 
         # 6. 关联知识点（按名称匹配已有知识点）
         if item.knowledge_points:
+            knowledge_ids = set()
             for kp_name in item.knowledge_points:
                 clean_name = kp_name.strip()
                 if not clean_name:
                     continue
                 kp_obj = _match_knowledge_point(session, clean_name)
-                if kp_obj:
-                    # 避免重复
-                    exists = session.exec(
-                        select(QuestionKnowledge).where(
-                            QuestionKnowledge.question_id == question.id,
-                            QuestionKnowledge.knowledge_point_id == kp_obj.id,
+                if kp_obj and kp_obj.id not in knowledge_ids:
+                    knowledge_ids.add(kp_obj.id)
+                    session.add(
+                        QuestionKnowledge(
+                            question_id=question.id,
+                            knowledge_point_id=kp_obj.id,
+                            is_primary=True,
                         )
-                    ).first()
-                    if not exists:
-                        session.add(
-                            QuestionKnowledge(
-                                question_id=question.id,
-                                knowledge_point_id=kp_obj.id,
-                                is_primary=True,
-                            )
-                        )
+                    )
 
         created_ids.append(question.id)
 
+    task.payload = {"request_hash": request_hash, "question_ids": created_ids}
     add_audit_event(
         session,
         action="commit_split_drafts",
         resource_type="question",
         actor=current_user,
-        changes={"count": len(created_ids), "question_ids": created_ids},
+        changes={"count": len(created_ids), "question_ids": created_ids, "embedding_task_id": task.id},
         request=request,
     )
     session.commit()
 
-    # 7. 异步触发 Embedding 生成（自动平滑降级，不阻断）
-    for q_id in created_ids:
-        q_obj = session.get(Question, q_id)
-        if q_obj:
-            raw_text = f"{q_obj.stem} {q_obj.answer or ''} {q_obj.analysis or ''}"
-            try:
-                vec = await embed_text(raw_text)
-                if vec:
-                    save_question_embedding(session, q_obj.id, vec)
-                    session.commit()
-            except Exception as e:
-                logger.warning(f"题目 #{q_id} 向量生成异常: {e}")
+    background_tasks.add_task(run_import_embedding, task.id)
 
     return BatchCurateCommitResponse(
         created_count=len(created_ids),
         question_ids=created_ids,
+        embedding_task_id=task.id,
     )
 
 
@@ -478,7 +553,7 @@ async def _do_split_with_progress(task_id: int, text: str, source_id: int | None
 
 
 async def _do_tag(task_id: int, stem: str, options: list[str] | None, answer: str | None, question_id: int | None):
-    """后台执行打标并自动写回题目。"""
+    """只生成待审阅建议；后台任务不修改原题。"""
     with SessionLocal() as session:
         start_task(session, task_id)
         update_progress(session, task_id, 30, "正在调用线上模型分析题干与考点...")
@@ -486,19 +561,8 @@ async def _do_tag(task_id: int, stem: str, options: list[str] | None, answer: st
     try:
         res = await auto_tag_question(stem, options, answer, question_id)
         with SessionLocal() as session:
-            update_progress(session, task_id, 80, "分析完成，正在更新题目元数据...")
-            if question_id and "error" not in res:
-                q = session.get(Question, question_id)
-                if q:
-                    if "difficulty" in res:
-                        q.difficulty = res["difficulty"]
-                    if "question_type" in res:
-                        try:
-                            q.question_type = QuestionType(res["question_type"])
-                        except ValueError:
-                            pass
-                    session.add(q)
-                    session.commit()
+            if "error" in res:
+                raise ValueError("未能生成打标建议，请检查模型服务后重试")
             finish_task(session, task_id, result=res)
     except Exception as e:
         logger.error(f"打标任务 #{task_id} 失败: {e}")
@@ -523,3 +587,75 @@ async def _do_embed(task_id: int, text: str, question_id: int | None):
         logger.error(f"向量任务 #{task_id} 失败: {e}")
         with SessionLocal() as session:
             fail_task(session, task_id, e)
+
+
+async def run_import_embedding(task_id: int) -> None:
+    """从持久化任务生成向量；已保存的向量是重启与手动重试的检查点。"""
+    with SessionLocal() as session:
+        payload = session.exec(
+            update(BackgroundTask)
+            .where(
+                BackgroundTask.id == task_id,
+                BackgroundTask.task_type == TaskType.EMBED_IMPORTED_QUESTIONS,
+                BackgroundTask.status == TaskStatus.PENDING,
+            )
+            .values(status=TaskStatus.RUNNING, started_at=utc_now())
+            .returning(BackgroundTask.payload)
+        ).scalar_one_or_none()
+        session.commit()
+    if payload is None:
+        return
+
+    try:
+        ids = payload["question_ids"]
+        with SessionLocal() as session:
+            stored_ids = set(
+                session.exec(
+                    select(QuestionEmbedding.question_id).where(
+                        QuestionEmbedding.question_id.in_(ids),
+                        QuestionEmbedding.model == settings.embedding_model,
+                    )
+                ).all()
+            )
+        stored_count = len(stored_ids)
+        failed_ids: list[int] = []
+        skipped_count = 0
+        for index, question_id in enumerate(ids, start=1):
+            if question_id in stored_ids:
+                continue
+            with SessionLocal() as session:
+                question = session.get(Question, question_id)
+                text = (
+                    f"{question.stem} {question.answer or ''} {question.analysis or ''}"
+                    if question and question.is_active
+                    else None
+                )
+            if text is None:
+                skipped_count += 1
+            else:
+                try:
+                    vector = await embed_text(text)
+                    if vector:
+                        with SessionLocal() as session:
+                            save_question_embedding(session, question_id, vector)
+                            session.commit()
+                        stored_count += 1
+                    else:
+                        failed_ids.append(question_id)
+                except Exception as error:
+                    logger.warning(f"入库向量任务 #{task_id} 处理题目 #{question_id} 失败: {type(error).__name__}")
+                    failed_ids.append(question_id)
+            with SessionLocal() as session:
+                update_progress(session, task_id, index * 100 // len(ids), f"已检查 {index}/{len(ids)} 道题目的向量")
+
+        result = {"stored_count": stored_count, "failed_question_ids": failed_ids, "skipped_count": skipped_count}
+        with SessionLocal() as session:
+            if failed_ids and not stored_count:
+                task = session.get(BackgroundTask, task_id)
+                task.result = result
+                fail_task(session, task_id, RuntimeError("未能生成题目向量，请检查向量服务配置后重试"))
+            else:
+                finish_task(session, task_id, result=result, partial=bool(failed_ids))
+    except Exception:
+        with SessionLocal() as session:
+            fail_task(session, task_id, RuntimeError("题目向量任务中断，请重试"))

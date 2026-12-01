@@ -2,8 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { http } from "@/lib/api";
+import { ApiError, api, http } from "@/lib/api";
 import {
   Badge,
   Button,
@@ -29,6 +28,12 @@ import {
   type SplitTaskResult,
 } from "@/lib/types";
 
+const EMBEDDING_TASK_PARAM = "embedding_task";
+const EMBEDDING_TASK_TYPE = "embed_imported_questions";
+
+type ImportCommit = { created_count: number; embedding_task_id: number };
+type ImportEmbeddingResult = { stored_count: number; failed_question_ids: number[]; skipped_count: number };
+
 function sleep(ms: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
   setTimeout(resolve, ms);
@@ -36,19 +41,62 @@ function sleep(ms: number): Promise<void> {
 }
 
 export default function QuestionImportPage() {
-  const router = useRouter();
   const { show, node } = useToast();
 
   const [rawText, setRawText] = React.useState("");
   const [drafts, setDrafts] = React.useState<SplitDraftQuestion[]>([]);
+  const [draftTaskId, setDraftTaskId] = React.useState<number | null>(null);
   const [task, setTask] = React.useState<LlmTaskStatus | null>(null);
   const [uploading, setUploading] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
   const [error, setError] = React.useState("");
+  const [unconfirmedCommit, setUnconfirmedCommit] = React.useState(false);
+  const [importCommit, setImportCommit] = React.useState<ImportCommit | null>(null);
+  const [embeddingTaskId, setEmbeddingTaskId] = React.useState<number | null>(null);
+  const [embeddingTask, setEmbeddingTask] = React.useState<LlmTaskStatus | null>(null);
+  const [embeddingError, setEmbeddingError] = React.useState("");
+  const [retryingEmbedding, setRetryingEmbedding] = React.useState(false);
+  const [pollVersion, setPollVersion] = React.useState(0);
 
   // 手动粘贴切题输入框显示切换
   const [showPasteModal, setShowPasteModal] = React.useState(false);
   const [pasteText, setPasteText] = React.useState("");
+
+  React.useEffect(() => {
+    const id = Number(new URLSearchParams(window.location.search).get(EMBEDDING_TASK_PARAM));
+    if (Number.isSafeInteger(id) && id > 0) setEmbeddingTaskId(id);
+  }, []);
+
+  React.useEffect(() => {
+    if (embeddingTaskId === null) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    async function refresh() {
+      try {
+        const status = await api<LlmTaskStatus>(`/api/v1/llm/tasks/${embeddingTaskId}`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (status.task_type !== EMBEDDING_TASK_TYPE) throw new Error("这不是入库向量任务");
+        setEmbeddingTask(status);
+        setEmbeddingError("");
+        if (status.status === "pending" || status.status === "running") {
+          timer = setTimeout(refresh, 1500);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setEmbeddingError(err instanceof Error ? err.message : "无法读取向量任务状态");
+        }
+      }
+    }
+
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [embeddingTaskId, pollVersion]);
 
   async function pollTask(taskId: number): Promise<SplitTaskResult> {
     for (let i = 0; i < 150; i++) {
@@ -68,12 +116,11 @@ export default function QuestionImportPage() {
   // 上传试卷文件切题
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || uploading || committing || unconfirmedCommit) return;
 
     setError("");
     setUploading(true);
-    const fd = new FormData();
-    fd.append("file", file);
+    setTask(null);
 
     try {
       show(`正在解析文档: ${file.name}...`, "info");
@@ -83,6 +130,7 @@ export default function QuestionImportPage() {
 
       const result = await pollTask(res.task_id);
       setDrafts(result.questions || []);
+      setDraftTaskId(res.task_id);
       show(`切题完成！共识别 ${result.questions?.length ?? 0} 道题目，请校对后确认入库`, "success");
     } catch (err) {
       setError(err instanceof Error ? err.message : "切题解析失败");
@@ -95,9 +143,10 @@ export default function QuestionImportPage() {
 
   // 纯文本切题
   async function handlePasteSplit() {
-    if (!pasteText.trim()) return;
+    if (!pasteText.trim() || uploading || committing || unconfirmedCommit) return;
     setError("");
     setUploading(true);
+    setTask(null);
     setShowPasteModal(false);
     setRawText(pasteText);
 
@@ -106,6 +155,7 @@ export default function QuestionImportPage() {
       show("纯文本切题任务已启动...", "info");
       const result = await pollTask(res.task_id);
       setDrafts(result.questions || []);
+      setDraftTaskId(res.task_id);
       show(`切题完成！共识别 ${result.questions?.length ?? 0} 道题目`, "success");
     } catch (err) {
       setError(err instanceof Error ? err.message : "切题失败");
@@ -116,19 +166,52 @@ export default function QuestionImportPage() {
 
   // 批量确认入库
   async function commitAllDrafts() {
-    if (drafts.length === 0) return;
+    if (drafts.length === 0 || draftTaskId === null || committing || uploading) return;
+    setError("");
     setCommitting(true);
     try {
-      const res = await http.post<{ created_count: number; question_ids: number[] }>(
-        "/api/v1/llm/commit-drafts",
-        { questions: drafts },
-      );
-      show(`成功将 ${res.created_count} 道题目正式存入题库！`, "success");
-      router.push("/questions");
+      const res = await api<ImportCommit>("/api/v1/llm/commit-drafts", {
+        method: "POST",
+        headers: { "Idempotency-Key": `split-${draftTaskId}` },
+        body: JSON.stringify({ questions: drafts }),
+      });
+      setUnconfirmedCommit(false);
+      setDrafts([]);
+      setDraftTaskId(null);
+      setImportCommit(res);
+      setEmbeddingTask(null);
+      setEmbeddingError("");
+      setEmbeddingTaskId(res.embedding_task_id);
+      const url = new URL(window.location.href);
+      url.searchParams.set(EMBEDDING_TASK_PARAM, String(res.embedding_task_id));
+      window.history.replaceState(null, "", url);
+      show(`已将 ${res.created_count} 道题目存入题库，向量由后台生成`, "success");
     } catch (err) {
-      show(err instanceof Error ? err.message : "入库失败", "error");
+      const uncertain = !(err instanceof ApiError) || err.status >= 500;
+      setUnconfirmedCommit(uncertain);
+      setError(
+        uncertain
+          ? "暂时无法确认是否已入库。请重试当前批次，不要重新切题；重试不会重复入库。"
+          : err.message,
+      );
     } finally {
       setCommitting(false);
+    }
+  }
+
+  async function retryEmbedding() {
+    if (embeddingTaskId === null || retryingEmbedding) return;
+    setRetryingEmbedding(true);
+    try {
+      await http.post(`/api/v1/llm/tasks/${embeddingTaskId}/retry`);
+      setEmbeddingTask(null);
+      setEmbeddingError("");
+      setPollVersion((value) => value + 1);
+    } catch (err) {
+      show(err instanceof Error ? err.message : "无法重试向量任务", "error");
+      setPollVersion((value) => value + 1);
+    } finally {
+      setRetryingEmbedding(false);
     }
   }
 
@@ -145,6 +228,10 @@ export default function QuestionImportPage() {
   }
 
   const totalScoreEstimate = drafts.reduce((acc, q) => acc + (Number(q.total_score) || 0), 0);
+  const embeddingStatus = embeddingTask?.status;
+  const embeddingResult = embeddingTask?.result as ImportEmbeddingResult | undefined;
+  const embeddingFailed = embeddingStatus === "failed" || embeddingStatus === "partial_success";
+  const draftLocked = committing || unconfirmedCommit;
 
   return (
     <div className="space-y-4">
@@ -166,7 +253,7 @@ export default function QuestionImportPage() {
               type="file"
               className="hidden"
               accept=".docx,.pdf,.txt,.md"
-              disabled={uploading}
+              disabled={uploading || draftLocked}
               onChange={handleFileUpload}
             />
           </label>
@@ -174,7 +261,7 @@ export default function QuestionImportPage() {
             variant="outline"
             size="sm"
             onClick={() => setShowPasteModal(true)}
-            disabled={uploading}
+            disabled={uploading || draftLocked}
           >
             粘贴纯文本切题
           </Button>
@@ -206,6 +293,55 @@ export default function QuestionImportPage() {
 
       {error && <ErrorBox message={error} />}
 
+      {embeddingTaskId !== null && (
+        <Card aria-live="polite">
+          <CardHeader>
+            <CardTitle className="text-sm">
+              {importCommit ? `已入库 ${importCommit.created_count} 道题目` : "题库导入"} · 向量任务 #{embeddingTaskId}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            {embeddingError && (
+              <div className="space-y-2">
+                <ErrorBox message={embeddingError} />
+                <Button size="sm" variant="outline" onClick={() => setPollVersion((value) => value + 1)}>
+                  刷新状态
+                </Button>
+              </div>
+            )}
+            {!embeddingError && (
+              <>
+                {!embeddingTask && <p>正在读取后台任务状态…</p>}
+                {embeddingStatus === "pending" && <p>题目已可在题库中使用，向量等待后台生成。</p>}
+                {embeddingStatus === "running" && (
+                  <>
+                    <p>{embeddingTask?.progress_message || "正在后台生成向量…"}</p>
+                    <Progress value={embeddingTask?.progress ?? 0} />
+                  </>
+                )}
+                {embeddingStatus === "success" && (
+                  <p>向量处理完成（已生成 {embeddingResult?.stored_count ?? 0} 道）。</p>
+                )}
+                {embeddingFailed && (
+                  <>
+                    <p>
+                      {embeddingStatus === "partial_success"
+                        ? `有 ${embeddingResult?.failed_question_ids.length ?? 0} 道题未能生成向量。`
+                        : embeddingTask?.error_message || "向量生成失败。"}
+                      题目已入库，不受影响。
+                    </p>
+                    <Button size="sm" variant="outline" disabled={retryingEmbedding} onClick={retryEmbedding}>
+                      {retryingEmbedding ? "正在重试…" : "重试未完成的向量"}
+                    </Button>
+                  </>
+                )}
+                {embeddingStatus === "cancelled" && <p>向量任务已取消，题目仍可在题库中使用。</p>}
+              </>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {/* 粘贴文本模态浮层 */}
       {showPasteModal && (
         <div className="rounded-md border border-border bg-card p-4 space-y-3">
@@ -221,7 +357,7 @@ export default function QuestionImportPage() {
             onChange={(e) => setPasteText(e.target.value)}
             placeholder="例如：\n1. 已知 x^2 - 4 = 0，求 x 的值。\nA. 2  B. -2  C. ±2  D. 4"
           />
-          <Button size="sm" onClick={handlePasteSplit} disabled={!pasteText.trim()}>
+          <Button size="sm" onClick={handlePasteSplit} disabled={!pasteText.trim() || uploading || draftLocked}>
             开始切题
           </Button>
         </div>
@@ -257,8 +393,8 @@ export default function QuestionImportPage() {
             </div>
 
             {drafts.length > 0 && (
-              <Button size="sm" onClick={commitAllDrafts} disabled={committing}>
-                {committing ? "入库中..." : "✓ 确认并一键批量入库"}
+              <Button size="sm" onClick={commitAllDrafts} disabled={committing || uploading}>
+                {committing ? "入库中..." : unconfirmedCommit ? "重试确认入库" : "✓ 确认并一键批量入库"}
               </Button>
             )}
           </div>
@@ -268,7 +404,7 @@ export default function QuestionImportPage() {
               暂无待校对题目。请在上方点击「上传试卷文件」或「粘贴纯文本切题」，大模型将自动提取每题题干、选项、答案与解析。
             </Card>
           ) : (
-            <div className="space-y-4 max-h-[calc(100vh-280px)] overflow-y-auto pr-1">
+            <fieldset disabled={draftLocked} className="min-w-0 space-y-4 max-h-[calc(100vh-280px)] overflow-y-auto pr-1">
               {drafts.map((d, idx) => (
                 <Card key={idx} className="border-border">
                   <CardHeader className="flex flex-row items-center justify-between border-b border-border bg-muted/20 py-2.5 px-4">
@@ -395,7 +531,7 @@ export default function QuestionImportPage() {
                   </CardContent>
                 </Card>
               ))}
-            </div>
+            </fieldset>
           )}
         </div>
       </div>

@@ -15,9 +15,17 @@
 """
 
 from fastapi.testclient import TestClient
+from pytest import MonkeyPatch
+
+from app.api.v1 import llm as llm_module
 
 
-def test_r0_to_r5_complete_business_lifecycle(client: TestClient) -> None:
+def test_r0_to_r5_complete_business_lifecycle(client: TestClient, monkeypatch: MonkeyPatch) -> None:
+    async def embed_offline(_text: str) -> list[float]:
+        return [1.0, 0.0]
+
+    monkeypatch.setattr(llm_module, "embed_text", embed_offline)
+
     # =========================================================================
     # 步骤 1: [R0/R1] 管理员引导与教师权限
     # =========================================================================

@@ -140,13 +140,10 @@ async def auto_tag_question(
         raw_output = await client.chat(messages, temperature=0.1, max_tokens=1000)
         parsed = extract_json_payload(raw_output)
         if isinstance(parsed, dict):
-            # 校验并限制难度 1-5
-            diff = parsed.get("difficulty", 3)
-            try:
-                diff = max(1, min(5, int(diff)))
-            except (ValueError, TypeError):
-                diff = 3
-            parsed["difficulty"] = diff
+            # 缺失或无效的难度不应伪装成模型建议。
+            difficulty = parsed.get("difficulty")
+            if type(difficulty) is not int or not 1 <= difficulty <= 5:
+                parsed.pop("difficulty", None)
             return parsed
         return {"error": "解析打标结果格式异常"}
     except Exception as e:

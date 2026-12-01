@@ -6,14 +6,15 @@
 - 后台协程跑 LLM → 更新 task 状态
 - 前端轮询查 task 状态
 
-MVP 用 FastAPI BackgroundTasks 实现；后期切 Celery 改 base.py 即可。
+当前使用 FastAPI BackgroundTasks 执行，任务记录持久化在数据库中。
 """
 
 import traceback
 from typing import Any, Callable
 
 from loguru import logger
-from sqlmodel import Session
+from sqlalchemy import update
+from sqlmodel import Session, select
 
 from app.core.datetime_utils import utc_now
 from app.models.background_task import BackgroundTask, TaskStatus, TaskType
@@ -28,8 +29,9 @@ def create_task(
     resource_type: str | None = None,
     resource_id: int | None = None,
     created_by: int | None = None,
+    idempotency_key: str | None = None,
 ) -> BackgroundTask:
-    """创建任务记录（status=pending）"""
+    """向当前事务添加待处理任务，由调用方与业务数据一起提交。"""
     task = BackgroundTask(
         task_type=task_type,
         status=TaskStatus.PENDING,
@@ -37,10 +39,10 @@ def create_task(
         resource_type=resource_type,
         resource_id=resource_id,
         created_by=created_by,
+        idempotency_key=idempotency_key,
     )
     session.add(task)
-    session.commit()
-    session.refresh(task)
+    session.flush()
     return task
 
 
@@ -50,6 +52,7 @@ def start_task(session: Session, task_id: int) -> None:
     if not task:
         return
     task.status = TaskStatus.RUNNING
+    task.started_at = utc_now()
     session.add(task)
     session.commit()
     logger.info(f"[BackgroundTask #{task_id}] ({task.task_type.value}) 开始执行")
@@ -84,9 +87,12 @@ def finish_task(
     task.status = TaskStatus.PARTIAL_SUCCESS if partial else TaskStatus.SUCCESS
     task.progress = 100
     task.result = result or {}
+    task.finished_at = utc_now()
     session.add(task)
     session.commit()
     logger.info(f"[BackgroundTask #{task_id}] ({task.task_type.value}) 执行完成: {task.status.value}")
+
+
 def fail_task(
     session: Session,
     task_id: int,
@@ -131,12 +137,12 @@ def cancel_task(
 
 
 def recover_orphaned_tasks(session: Session) -> int:
-    """服务启动时扫描并自愈孤儿 running 状态的任务，标记为 failed。"""
-    from sqlmodel import select
+    """将无法从持久化参数恢复的遗留任务标记为中断。"""
 
     stale_tasks = session.exec(
         select(BackgroundTask).where(
-            BackgroundTask.status.in_([TaskStatus.RUNNING, TaskStatus.PENDING])
+            BackgroundTask.status.in_([TaskStatus.RUNNING, TaskStatus.PENDING]),
+            BackgroundTask.task_type != TaskType.EMBED_IMPORTED_QUESTIONS,
         )
     ).all()
     count = len(stale_tasks)
@@ -149,41 +155,29 @@ def recover_orphaned_tasks(session: Session) -> int:
         session.commit()
     return count
 
-async def run_async_task(
-    task_id: int,
-    func: Callable,
-    *args,
-    **kwargs,
-) -> None:
-    """
-    异步执行任务的封装
 
-    用法：
-        await run_async_task(
-            task_id=task.id,
-            func=do_split_exam,
-            source_id=source.id,
+def recover_import_embedding_tasks(session: Session) -> list[int]:
+    """将中断的入库向量任务放回队列，并返回待运行任务的 ID。"""
+    session.exec(
+        update(BackgroundTask)
+        .where(
+            BackgroundTask.task_type == TaskType.EMBED_IMPORTED_QUESTIONS,
+            BackgroundTask.status == TaskStatus.RUNNING,
         )
-    """
-    from app.core.database import SessionLocal
+        .values(status=TaskStatus.PENDING, started_at=None, progress=0, progress_message=None)
+    )
+    task_ids = session.exec(
+        select(BackgroundTask.id)
+        .where(
+            BackgroundTask.task_type == TaskType.EMBED_IMPORTED_QUESTIONS,
+            BackgroundTask.status == TaskStatus.PENDING,
+        )
+        .order_by(BackgroundTask.id)
+    ).all()
+    session.commit()
+    return list(task_ids)
 
-    # 1. 标记开始
-    with SessionLocal() as session:
-        start_task(session, task_id)
 
-    # 2. 执行（可能耗时 30-60 秒）
-    try:
-        result = await func(*args, **kwargs)
-
-        # 3. 标记完成
-        with SessionLocal() as session:
-            finish_task(session, task_id, result=result if isinstance(result, dict) else None)
-    except Exception as e:
-        # 4. 标记失败
-        with SessionLocal() as session:
-            fail_task(session, task_id, e)
-        # 不抛异常（后台任务不应影响主流程）
-        logger.error(f"[BackgroundTask #{task_id}] 异步执行抛出未捕获异常: {e}")
 def schedule_task(
     background_tasks,
     session: Session,
@@ -195,24 +189,7 @@ def schedule_task(
     created_by: int | None = None,
     **func_kwargs,
 ) -> BackgroundTask:
-    """
-    在 FastAPI 路由中调度一个后台任务
-
-    用法：
-        @router.post("/split")
-        async def split_endpoint(payload: dict, bg: BackgroundTasks, session: Session = Depends(...)):
-            task = schedule_task(
-                background_tasks=bg,
-                session=session,
-                task_type=TaskType.SPLIT_EXAM,
-                func=do_split_exam,
-                payload=payload,
-                resource_id=source_id,
-                text=payload["text"],
-            )
-            return {"task_id": task.id}
-    """
-    # 创建任务记录
+    """登记由自身维护状态的后台函数；调用方须提交任务事务。"""
     task = create_task(
         session=session,
         task_type=task_type,
@@ -222,12 +199,6 @@ def schedule_task(
         created_by=created_by,
     )
 
-    # 调度后台执行
-    background_tasks.add_task(
-        run_async_task,
-        task.id,
-        func,
-        **func_kwargs,
-    )
+    background_tasks.add_task(func, task.id, **func_kwargs)
 
     return task

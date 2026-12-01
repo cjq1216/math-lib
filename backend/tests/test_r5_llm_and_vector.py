@@ -4,9 +4,11 @@ import io
 
 import docx
 import pypdf
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
+from app.core.config import settings
 from app.models.background_task import TaskStatus, TaskType
 from app.models.question import Question, QuestionType
 from app.services.llm_client import extract_json_payload
@@ -22,6 +24,12 @@ from app.services.vector_service import (
     cosine_similarity,
     save_question_embedding,
 )
+
+
+@pytest.fixture(autouse=True)
+def offline_provider(monkeypatch):
+    """本模块验证本地任务和降级行为，不能向真实供应商发送试题。"""
+    monkeypatch.setattr(settings, "minimax_api_key", "")
 
 
 def _init_auth(client: TestClient) -> tuple[dict[str, str], dict[str, str]]:
@@ -47,6 +55,47 @@ def _init_auth(client: TestClient) -> tuple[dict[str, str], dict[str, str]]:
     teacher_headers = {"Authorization": f"Bearer {teacher_token}"}
 
     return admin_headers, teacher_headers
+
+
+def test_tagging_leaves_teacher_metadata_untouched(client, test_engine, monkeypatch):
+    _, headers = _init_auth(client)
+    with Session(test_engine) as session:
+        question = Question(stem="求 x 的值", difficulty=5, question_type=QuestionType.SOLUTION, tags=["人工"])
+        session.add(question)
+        session.commit()
+        qid = question.id
+
+    suggestions = {"difficulty": 1, "question_type": "fill", "tags": ["计算"], "knowledge_points": ["方程"]}
+
+    async def tag(*args):
+        return suggestions
+
+    monkeypatch.setattr("app.api.v1.llm.auto_tag_question", tag)
+    def run():
+        submitted = client.post("/api/v1/llm/tag", headers=headers, json={"stem": "求 x 的值", "question_id": qid})
+        assert submitted.status_code == 200
+        return client.get(f"/api/v1/llm/tasks/{submitted.json()['task_id']}", headers=headers).json()
+
+    task = run()
+    assert task["status"] == "success" and task["result"] == suggestions
+    suggestions.clear()
+    suggestions["error"] = "解析失败"
+    assert run()["status"] == "failed"
+    with Session(test_engine) as session:
+        stored = session.get(Question, qid)
+        assert (stored.difficulty, stored.question_type, stored.tags) == (5, QuestionType.SOLUTION, ["人工"])
+
+
+@pytest.mark.asyncio
+async def test_tagging_does_not_invent_a_difficulty(monkeypatch):
+    from app.services.llm_service import auto_tag_question
+
+    class TagClient:
+        async def chat(self, *args, **kwargs):
+            return '{"difficulty":0,"knowledge_points":["方程"]}'
+
+    monkeypatch.setattr("app.services.llm_service.get_llm_client", TagClient)
+    assert await auto_tag_question("求 x 的值") == {"knowledge_points": ["方程"]}
 
 
 def _create_mock_docx() -> bytes:
@@ -230,12 +279,37 @@ def test_vector_similarity_search_and_graceful_degradation(client: TestClient, t
     assert similar_items[0]["question_id"] == q2_id
     assert similar_items[0]["similarity"] > 0.95
 
-    # 4. 测试 Embedding 平滑降级（无 Key 时返回 None，绝不抛出 500 异常）
-    # 当 MINIMAX_API_KEY 为空时
+    # 无 Key 时必须降级，不能从真实供应商取回向量。
     import asyncio
     vector_result = asyncio.run(embed_text("测试题干文本"))
-    # 在未配置真实有效 key 时返回 None，平滑跳过
-    assert vector_result is None or isinstance(vector_result, list)
+    assert vector_result is None
+
+
+def test_top_k_stays_in_source_model_and_dimension(client, test_engine):
+    _, headers = _init_auth(client)
+    with Session(test_engine) as session:
+        ids = []
+        for model, vector, active in [
+            ("previous-model", [1, 0], True),   # 查询题本身
+            ("another-model", [1, 0], True),    # 同维度不代表同向量空间
+            ("previous-model", [1], True),      # threshold=0 也不应进入候选
+            ("previous-model", [1, 0], False),
+            ("previous-model", [0, 1], True),
+            ("previous-model", [1, 1], True),
+            ("previous-model", [1, 1], True),
+            ("previous-model", [1, 0], True),
+        ]:
+            question = Question(stem="模型隔离", is_active=active)
+            session.add(question)
+            session.flush()
+            ids.append(question.id)
+            save_question_embedding(session, question.id, vector, model)
+        session.commit()
+    url = f"/api/v1/llm/questions/{ids[0]}/similar?threshold=0"
+    for k, expected in [(2, [ids[7], ids[5]]), (20, [ids[7], ids[5], ids[6], ids[4]])]:
+        response = client.get(f"{url}&top_k={k}", headers=headers)
+        assert response.status_code == 200
+        assert [q["question_id"] for q in response.json()] == expected
 
 
 def test_llm_json_extractor_robustness():

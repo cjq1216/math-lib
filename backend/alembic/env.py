@@ -1,30 +1,20 @@
 """Alembic 迁移环境配置。"""
 
 from logging.config import fileConfig
-from pathlib import Path
 
 from sqlalchemy import engine_from_config, pool
-from sqlalchemy.engine import make_url
 from sqlmodel import SQLModel
 
 from alembic import context
 from app import models as _models  # noqa: F401
 from app.core.config import settings
+from app.core.storage_lock import sqlite_database_path, storage_lock
 
 config = context.config
 if not config.get_main_option("sqlalchemy.url"):
     config.set_main_option("sqlalchemy.url", settings.sync_database_url)
 
-database_url = make_url(config.get_main_option("sqlalchemy.url"))
-if database_url.drivername.startswith("sqlite") and database_url.database not in {
-    None,
-    "",
-    ":memory:",
-}:
-    Path(database_url.database).expanduser().resolve().parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+database_path = sqlite_database_path(config.get_main_option("sqlalchemy.url"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
@@ -53,7 +43,7 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
 
-    with connectable.connect() as connection:
+    with storage_lock(database_path), connectable.connect() as connection:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

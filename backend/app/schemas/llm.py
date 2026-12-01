@@ -84,6 +84,7 @@ class BatchCurateCommitRequest(StrictSchema):
 class BatchCurateCommitResponse(StrictSchema):
     created_count: int
     question_ids: list[int]
+    embedding_task_id: int
 
 
 class SimilarQuestionItem(StrictSchema):

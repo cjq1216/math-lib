@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from abc import ABC, abstractmethod
 from typing import Any
@@ -154,20 +155,37 @@ class MiniMaxClient(LLMClient):
             return []
 
         headers = self._get_headers()
-        url = f"{self.base_url}/embeddings"
-
-        # 支持标准 OpenAI input 字段与 MiniMax 兼容格式
-        payload = {
-            "model": self.embedding_model,
-            "input": texts,
-        }
+        native = settings.embedding_protocol == "minimax_native"
+        if native:
+            if not settings.minimax_group_id or self.embedding_model != "embo-01":
+                raise LLMConfigurationError("MiniMax 原生向量需要 MINIMAX_GROUP_ID 和 EMBEDDING_MODEL=embo-01")
+            # 官方原生协议与聊天网关独立；不向自定义主机转发 GroupId。
+            url = "https://api.minimax.chat/v1/embeddings"
+            params = {"GroupId": settings.minimax_group_id}
+            payload = {"model": self.embedding_model, "texts": texts, "type": "db"}
+        else:
+            url = f"{self.base_url}/embeddings"
+            params = None
+            payload = {"model": self.embedding_model, "input": texts}
 
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(url, headers=headers, json=payload)
+            resp = await client.post(url, headers=headers, params=params, json=payload)
             if resp.status_code != 200:
-                raise LLMError(f"MiniMax Embedding 失败 ({resp.status_code}): {resp.text}", status_code=resp.status_code)
+                raise LLMError(f"向量接口返回 HTTP {resp.status_code}", status_code=resp.status_code)
 
             data = resp.json()
+            if native:
+                code = data.get("base_resp", {}).get("status_code")
+                if code != 0:
+                    raise LLMError(f"MiniMax 原生向量调用失败：业务码 {code}", status_code=code)
+                vectors = data.get("vectors")
+                if not isinstance(vectors, list) or len(vectors) != len(texts) or any(
+                    not isinstance(v, list) or len(v) != 1536
+                    or not all(type(x) in (int, float) and math.isfinite(x) for x in v)
+                    for v in vectors
+                ):
+                    raise LLMError("MiniMax 返回的向量数量、维度或数值无效")
+                return vectors
             items = data.get("data", [])
             # 保证按原始索引顺序返回
             items_sorted = sorted(items, key=lambda x: x.get("index", 0))

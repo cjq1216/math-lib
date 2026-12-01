@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useParams } from "next/navigation";
-import { http } from "@/lib/api";
+import { api } from "@/lib/api";
 import { ErrorBox, Loading } from "@/components/ui";
 import { QuestionEditor } from "@/components/QuestionEditor";
 import type { QuestionDetail } from "@/lib/types";
@@ -17,20 +17,26 @@ export default function EditQuestionPage() {
 
   React.useEffect(() => {
     if (!id) return;
-    http
-      .get<QuestionDetail>(`/api/v1/questions/${id}`)
+    const request = new AbortController();
+    setError("");
+    api<QuestionDetail>(`/api/v1/questions/${id}`, { signal: request.signal })
       .then(setData)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .catch((e: unknown) => {
+        if (!request.signal.aborted) setError(e instanceof Error ? e.message : "无法读取题目");
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setLoading(false);
+      });
+    return () => request.abort();
   }, [id]);
 
-  if (loading) return <Loading />;
+  if (loading || (!error && data?.id !== Number(id))) return <Loading />;
   if (error) return <ErrorBox message={error} />;
 
   return (
     <div className="space-y-4">
       <h1 className="text-2xl font-bold">编辑题目 #{id}</h1>
-      <QuestionEditor initial={data} />
+      <QuestionEditor key={data?.id} initial={data} />
     </div>
   );
 }
