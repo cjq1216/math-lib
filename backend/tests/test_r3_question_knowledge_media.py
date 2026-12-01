@@ -2,11 +2,15 @@
 
 import base64
 import io
+from datetime import UTC, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
 from app.models.paper import Paper, PaperQuestion, PaperStatus
+from app.models.question import Question
+from app.models.source import Source
 
 TINY_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
@@ -502,3 +506,84 @@ def test_paper_snapshot_isolation(client: TestClient, test_engine):
     assert frozen_snapshot["analysis"] == original_analysis
     assert frozen_snapshot["options"] == original_options
     assert frozen_snapshot["stem"] != tampered_stem
+
+
+@pytest.mark.parametrize("field", ["stem", "question_type", "difficulty", "total_score", "is_verified"])
+def test_question_patch_rejects_explicit_null(client: TestClient, field: str):
+    _, teacher_h = _init_auth(client)
+    created = client.post("/api/v1/questions/", headers=teacher_h, json={"stem": "原题"})
+    path = f"/api/v1/questions/{created.json()['id']}"
+    response = client.patch(path, headers=teacher_h, json={field: None, "analysis": "不应写入"})
+    assert response.status_code == 422
+    assert client.get(path, headers=teacher_h).json()["analysis"] is None
+
+
+def test_question_source_validation_and_nullable_fields(client: TestClient, test_engine):
+    _, teacher_h = _init_auth(client)
+    with Session(test_engine) as session:
+        source = Source(title="七年级练习册")
+        session.add(source)
+        session.flush()
+        source_id = source.id
+        session.commit()
+
+    invalid_payloads = ({"stem": " \n\t "}, {"stem": "未知来源试题", "source_id": source_id + 1})
+    for payload in invalid_payloads:
+        assert client.post("/api/v1/questions/", headers=teacher_h, json=payload).status_code == 422
+    assert client.get("/api/v1/questions/", headers=teacher_h).json()["total"] == 0
+
+    created = client.post(
+        "/api/v1/questions/", headers=teacher_h,
+        json={"stem": "有来源试题", "source_id": source_id, "source_page": 2},
+    )
+    assert created.status_code == 201
+    path = f"/api/v1/questions/{created.json()['id']}"
+    invalid_patch = client.patch(
+        path, headers=teacher_h, json={"source_id": source_id + 1, "stem": "不应写入"},
+    )
+    assert invalid_patch.status_code == 422
+    detail = client.get(path, headers=teacher_h).json()
+    assert (detail["stem"], detail["source_id"], detail["source_page"]) == ("有来源试题", source_id, 2)
+    assert client.patch(path, headers=teacher_h, json={"source_id": None}).status_code == 200
+    assert client.get(path, headers=teacher_h).json()["source_id"] is None
+
+
+def test_question_subquestions_keep_explicit_and_implicit_order(client: TestClient):
+    _, teacher_h = _init_auth(client)
+    rows = [
+        {"label": "后", "display_order": 3},
+        {"label": "中"},
+        {"label": "前", "display_order": 0},
+    ]
+    created = client.post(
+        "/api/v1/questions/", headers=teacher_h, json={"stem": "复合题", "sub_questions": rows},
+    )
+    assert created.status_code == 201
+    path = f"/api/v1/questions/{created.json()['id']}"
+    for method, endpoint, payload in (
+        (client.patch, path, {"sub_questions": rows}),
+        (client.put, f"{path}/sub-questions", {"items": rows}),
+    ):
+        detail = client.get(path, headers=teacher_h).json()
+        assert [(q["label"], q["display_order"]) for q in detail["sub_questions"]] == [
+            ("前", 0), ("中", 1), ("后", 3),
+        ]
+        assert method(endpoint, headers=teacher_h, json=payload).status_code == 200
+    assert [q["label"] for q in client.get(path, headers=teacher_h).json()["sub_questions"]] == [
+        "前", "中", "后",
+    ]
+
+
+def test_question_pagination_has_stable_order_when_timestamps_tie(client, test_engine):
+    _, teacher_h = _init_auth(client)
+    created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    with Session(test_engine) as session:
+        rows = [Question(stem=stem, created_at=created_at) for stem in ("甲", "乙", "丙")]
+        session.add_all(rows)
+        session.flush()
+        ids = [q.id for q in reversed(rows)]
+        session.commit()
+    first = client.get("/api/v1/questions/", headers=teacher_h, params={"skip": 0, "limit": 2}).json()
+    second = client.get("/api/v1/questions/", headers=teacher_h, params={"skip": 2, "limit": 2}).json()
+    assert first["total"] == second["total"] == 3
+    assert [q["id"] for q in first["items"] + second["items"]] == ids

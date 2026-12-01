@@ -51,10 +51,10 @@ class HomeworkPaperQuestionRead(StrictSchema):
 
 class QuestionResultInput(StrictSchema):
     paper_question_id: int
-    score: float = Field(ge=0)
+    score: float = Field(ge=0, allow_inf_nan=False)
     is_correct: bool | None = None
     answer_text: str | None = None
-    time_spent_seconds: int | None = Field(default=None, ge=0)
+    time_spent_seconds: int | None = Field(default=None, ge=0, lt=2**63)
 
 
 class QuestionResultRead(StrictSchema):
@@ -68,10 +68,9 @@ class QuestionResultRead(StrictSchema):
     time_spent_seconds: int | None = None
 class HomeworkResultCreate(StrictSchema):
     student_id: int
-    total_score: float | None = Field(default=None, ge=0)
-    max_score: float | None = Field(default=None, gt=0)
-    time_spent_minutes: int | None = Field(default=None, ge=0)
-    result_detail: list[dict] | None = None
+    total_score: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_score: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    time_spent_minutes: int | None = Field(default=None, ge=0, lt=2**63)
     question_results: list[QuestionResultInput] | None = None
     teacher_comment: str | None = None
 

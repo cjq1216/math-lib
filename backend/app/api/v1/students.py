@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
+from pydantic import ValidationError
 from sqlalchemy import or_
 from sqlmodel import Session, select
 
@@ -53,7 +54,7 @@ def _join_student_to_class(session: Session, student_id: int, class_id: int) -> 
     ).first()
     if relation is None:
         session.add(ClassStudent(class_id=class_id, student_id=student_id))
-    else:
+    elif relation.left_at is not None:
         relation.left_at = None
         relation.joined_at = utc_now()
         session.add(relation)
@@ -207,75 +208,79 @@ async def import_students(
         raise HTTPException(status_code=400, detail=f"无法读取 Excel: {error}") from error
     worksheet = workbook.active
     headers = [cell.value for cell in worksheet[1]]
-    expected = ["学号", "姓名", "性别", "年级", "联系电话", "家长电话", "备注"]
-    if not all(header in headers for header in ["学号", "姓名", "年级"]):
-        raise HTTPException(status_code=400, detail=f"Excel 至少需要包含列：{expected}")
+    column_names = {
+        "student_no": "学号",
+        "name": "姓名",
+        "gender": "性别",
+        "grade": "年级",
+        "phone": "联系电话",
+        "parent_phone": "家长电话",
+        "notes": "备注",
+    }
+    if not {"学号", "姓名", "年级"}.issubset(headers):
+        raise HTTPException(status_code=400, detail="Excel 至少需要包含列：学号、姓名、年级")
 
-    columns = {header: index for index, header in enumerate(headers) if header}
+    columns = {field: headers.index(label) for field, label in column_names.items() if label in headers}
     created = 0
     updated = 0
     errors: list[ImportErrorItem] = []
     for row_index, row in enumerate(
         worksheet.iter_rows(min_row=2, values_only=True), start=2
     ):
-        if not row[columns["学号"]]:
+        values = {}
+        for field, index in columns.items():
+            value = row[index]
+            if value is not None:
+                values[field] = value if field == "grade" else str(value).strip()
+        if not values:
             continue
         try:
-            student_no = str(row[columns["学号"]]).strip()
-            name = str(row[columns["姓名"]]).strip()
-            grade = int(row[columns["年级"]])
-            if grade not in {7, 8, 9}:
-                raise ValueError("年级必须是 7、8 或 9")
-
-            student = session.exec(
-                select(Student).where(Student.student_no == student_no)
-            ).first()
-            if student is not None:
-                if (
-                    current_user.role != UserRole.ADMIN
-                    and not can_access_student(session, current_user, student.id)
-                    and student.created_by != current_user.id
-                ):
-                    errors.append(
-                        ImportErrorItem(
-                            row=row_index,
-                            column="学号",
-                            code="student_forbidden",
-                            message=f"无权更新学号 {student_no}",
-                        )
-                    )
-                    continue
-                student.name = name
-                student.grade = grade
-                if "性别" in columns and row[columns["性别"]]:
-                    student.gender = str(row[columns["性别"]])
-                student.updated_at = utc_now()
-                session.add(student)
-                updated += 1
-            else:
-                student = Student(
-                    student_no=student_no,
-                    name=name,
-                    gender=(str(row[columns["性别"]]) if "性别" in columns and row[columns["性别"]] else None),
-                    grade=grade,
-                    phone=(str(row[columns["联系电话"]]) if "联系电话" in columns and row[columns["联系电话"]] else None),
-                    parent_phone=(str(row[columns["家长电话"]]) if "家长电话" in columns and row[columns["家长电话"]] else None),
-                    notes=(str(row[columns["备注"]]) if "备注" in columns and row[columns["备注"]] else None),
-                    created_by=current_user.id,
-                )
-                session.add(student)
-                session.flush()
-                created += 1
-            if class_id is not None:
-                _join_student_to_class(session, student.id, class_id)
-        except Exception as error:
-            errors.append(
-                ImportErrorItem(
+            data = StudentCreate.model_validate(values)
+        except ValidationError as error:
+            for issue in error.errors():
+                label = column_names[issue["loc"][0]]
+                errors.append(ImportErrorItem(
                     row=row_index,
+                    column=label,
                     code="invalid_row",
-                    message=str(error),
-                )
-            )
+                    message="年级必须是 7、8 或 9" if label == "年级" else f"{label}为空或不符合格式要求",
+                ))
+            continue
+
+        student = session.exec(
+            select(Student).where(Student.student_no == data.student_no)
+        ).first()
+        if student is not None:
+            if (
+                current_user.role != UserRole.ADMIN
+                and student.created_by != current_user.id
+                and not can_access_student(session, current_user, student.id)
+            ):
+                errors.append(ImportErrorItem(
+                    row=row_index, column="学号", code="student_forbidden",
+                    message=f"无权更新学号 {data.student_no}",
+                ))
+                continue
+            if class_id is not None and not student.is_active:
+                errors.append(ImportErrorItem(
+                    row=row_index, column="学号", code="student_inactive",
+                    message="学生已停用，请先启用再加入班级",
+                ))
+                continue
+            student.name = data.name
+            student.grade = data.grade
+            if data.gender:
+                student.gender = data.gender
+            student.updated_at = utc_now()
+            session.add(student)
+            updated += 1
+        else:
+            student = Student(**data.model_dump(exclude={"class_id"}), created_by=current_user.id)
+            session.add(student)
+            session.flush()
+            created += 1
+        if class_id is not None:
+            _join_student_to_class(session, student.id, class_id)
 
     add_audit_event(
         session,

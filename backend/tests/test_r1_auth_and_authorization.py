@@ -131,11 +131,8 @@ def test_auth_bootstrap_me_refresh_rotation_and_invalid_tokens(client: TestClien
         headers={"Authorization": f"Bearer {expired_access}"},
     ).status_code == 401
 
-    client.cookies.set(
-        settings.auth_refresh_cookie_name,
-        refresh_cookie,
-        path="/api/v1/auth",
-    )
+    client.cookies.clear()
+    client.cookies.set(settings.auth_refresh_cookie_name, refresh_cookie)
     replay = client.post("/api/v1/auth/refresh")
     assert replay.status_code == 401
     assert client.get(
@@ -254,6 +251,14 @@ def test_class_student_object_isolation_and_membership_lifecycle(client: TestCli
     assert client.get(
         f"/api/v1/classes/{class_id}/students", headers=headers_a
     ).json() == []
+
+    student_path = f"/api/v1/students/{student_id}"
+    roster_entry = f"/api/v1/classes/{class_id}/students/{student_id}"
+    assert client.delete(student_path, headers=admin_headers).status_code == 200
+    inactive_join = client.post(roster_entry, headers=admin_headers)
+    assert inactive_join.status_code == 422
+    assert "已停用" in inactive_join.json()["detail"]
+    assert client.post(f"{student_path}/enable", headers=admin_headers).status_code == 200
 
     rejoined = client.post(
         f"/api/v1/classes/{class_id}/students/{student_id}", headers=headers_a
@@ -524,8 +529,19 @@ def test_excel_import_returns_structured_errors(client: TestClient) -> None:
 
     admin_auth = _register_admin(client)
     admin_headers = _auth_headers(admin_auth)
+    classroom = client.post(
+        "/api/v1/classes/",
+        headers=admin_headers,
+        json={"name": "导入班级", "grade": 7, "semester": "上"},
+    ).json()
+    inactive = client.post(
+        "/api/v1/students/",
+        headers=admin_headers,
+        json={"student_no": "E007", "name": "原姓名", "grade": 7},
+    ).json()
+    assert client.delete(f"/api/v1/students/{inactive['id']}", headers=admin_headers).status_code == 200
 
-    # 故意构造一份包含重复学号与非法年级的 xlsx
+    # 合法行、重复学号、无效资料与停用学生混在同一份工作簿。
     wb = Workbook()
     ws = wb.active
     ws.title = "学生信息"
@@ -534,21 +550,35 @@ def test_excel_import_returns_structured_errors(client: TestClient) -> None:
     ws.append(["E001", "重复学号", "男", 7, "", "", ""])
     ws.append(["E002", "非法年级", "男", 13, "", "", ""])
     ws.append(["E003", "另一正常学生", "女", 8, "", "", ""])
+    ws.append(["E004", None, "女", 8, "", "", ""])
+    ws.append(["E005", "年级含小数", "男", 7.5, "", "", ""])
+    ws.append([None, "缺少学号", "男", 7, "", "", ""])
+    ws.append(["E007", "不应更新", "男", 7, "", "", ""])
     buffer = io.BytesIO()
     wb.save(buffer)
     buffer.seek(0)
 
     response = client.post(
-        "/api/v1/students/import",
+        f"/api/v1/students/import?class_id={classroom['id']}",
         headers=admin_headers,
         files={"file": ("students.xlsx", buffer, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["created"] >= 2
-    assert any(err["code"] == "invalid_row" for err in body["errors"])
-    # 重复学号不能算 created
-    assert body["created"] < 4
+    assert (body["created"], body["updated"]) == (2, 1)
+    assert [(error["row"], error["column"], error["code"]) for error in body["errors"]] == [
+        (4, "年级", "invalid_row"),
+        (6, "姓名", "invalid_row"),
+        (7, "年级", "invalid_row"),
+        (8, "学号", "invalid_row"),
+        (9, "学号", "student_inactive"),
+    ]
+    roster = client.get(f"/api/v1/classes/{classroom['id']}/students", headers=admin_headers).json()
+    assert [(student["student_no"], student["name"]) for student in roster] == [
+        ("E001", "重复学号"), ("E003", "另一正常学生"),
+    ]
+    stored = client.get(f"/api/v1/students/{inactive['id']}", headers=admin_headers).json()
+    assert stored["name"] == "原姓名"
 
 
 def test_excel_import_missing_required_columns_returns_400(client: TestClient) -> None:

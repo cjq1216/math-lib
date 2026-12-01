@@ -246,3 +246,74 @@ def test_type_scores_custom_strategy(test_engine):
                 assert pq.score == 5.0
             elif q.question_type == QuestionType.SOLUTION:
                 assert pq.score == 12.0
+
+
+def test_required_coverage_backtracks_across_type_quotas(test_engine):
+    with Session(test_engine) as session:
+        # 贪心先选覆盖更多知识点的单选题 {101,102} 会堵住 103；
+        # 唯一可行解是单选题 {101,103} 加填空题 {102}。
+        rows = [
+            (QuestionType.CHOICE_SINGLE, [101, 102]),
+            (QuestionType.CHOICE_SINGLE, [101, 103]),
+            (QuestionType.FILL, [102]),
+            (QuestionType.FILL, [104]),
+        ]
+        ids = []
+        for index, (kind, tags) in enumerate(rows):
+            q = Question(stem=f"候选 {index}", question_type=kind)
+            session.add(q)
+            session.flush()
+            ids.append(q.id)
+            for kp in tags:
+                session.add(QuestionKnowledge(question_id=q.id, knowledge_point_id=kp))
+        session.flush()
+
+        constraint = {
+            "type_distribution": {"choice_single": 1, "fill": 1},
+            "required_kps": [101, 102, 103],
+        }
+        for seed in (0, 1):
+            _, questions = generate_paper(session, "精确覆盖", constraint, seed=seed)
+            assert {q.question_id for q in questions} == {ids[1], ids[2]}
+
+        constraint["required_kps"].append(104)
+        with pytest.raises(ConstraintUnsatisfiableError) as exc:
+            generate_paper(session, "无法覆盖", constraint)
+        assert exc.value.to_dict()["conflicting_required_kps"] == [101, 102, 103, 104]
+        assert session.exec(select(Paper).where(Paper.title == "无法覆盖")).first() is None
+
+
+def test_difficulty_targets_include_required_picks_and_use_nearest_fallback(test_engine):
+    with Session(test_engine) as session:
+        ids = {}
+        for difficulty, count in ((1, 3), (3, 1), (4, 2)):
+            ids[difficulty] = []
+            for idx in range(count):
+                q = Question(stem=f"难度 {difficulty}：{idx}", difficulty=difficulty)
+                session.add(q)
+                session.flush()
+                ids[difficulty].append(q.id)
+        session.add(QuestionKnowledge(question_id=ids[1][0], knowledge_point_id=101))
+        session.flush()
+
+        constraint = {
+            "type_distribution": {"choice_single": 4},
+            "difficulty_ratio": {"1": 1, "4": 3},
+            "required_kps": [101],
+        }
+        _, questions = generate_paper(session, "难度比例", constraint, seed=4)
+        assert {q.question_id for q in questions} == {ids[1][0], *ids[3], *ids[4]}
+
+
+@pytest.mark.parametrize(("total", "expected"), [
+    (1.1, [0.1] * 3 + [0.2] * 4),
+    (0.6, [0.08] * 3 + [0.09] * 4),
+    (0.625, [0.089] * 5 + [0.09] * 2),
+])
+def test_generate_allocates_small_total_without_negative_scores(test_engine, total, expected):
+    with Session(test_engine) as session:
+        _seed_sample_questions(session)
+        constraint = {"type_distribution": {"choice_single": 7}, "total_score": total}
+        paper, questions = generate_paper(session, "小分值试卷", constraint)
+        assert sorted(q.score for q in questions) == expected
+        assert sum(q.score for q in questions) == pytest.approx(paper.total_score)

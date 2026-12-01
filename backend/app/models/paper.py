@@ -85,5 +85,20 @@ class PaperQuestion(SQLModel, table=True):
     answer_snapshot: Optional[str] = Field(default=None)
     analysis_snapshot: Optional[str] = Field(default=None)
     options_snapshot: Optional[list[str]] = Field(default=None, sa_type=JSON)
+    details_snapshot: Optional[dict] = Field(default=None, sa_type=JSON)
 
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class PaperQuestionMedia(SQLModel, table=True):
+    """冻结试卷的媒体排列，同时持有文件的数据库引用。"""
+
+    __tablename__ = "paper_question_media"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    paper_question_id: int = Field(foreign_key="paper_questions.id", index=True, ondelete="CASCADE")
+    media_id: int = Field(foreign_key="media_resource.id", index=True, ondelete="RESTRICT")
+    storage_path: str = Field(max_length=512)
+    # 为空时仅持有内联图片的引用，不在题面重复输出。
+    usage_type: Optional[str] = Field(default=None, max_length=16)
+    alt_text: Optional[str] = Field(default=None, max_length=255)

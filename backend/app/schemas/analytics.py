@@ -80,7 +80,7 @@ class ClassOverview(StrictSchema):
 class CreateTargetedHomeworkRequest(StrictSchema):
     title: str = Field(min_length=1, max_length=255)
     question_ids: list[int] = Field(min_length=1)
-    score_per_question: float = Field(default=5.0, gt=0)
+    score_per_question: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
 
 class CreateTargetedHomeworkResponse(StrictSchema):

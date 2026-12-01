@@ -2,6 +2,9 @@
 
 import io
 import re
+from dataclasses import dataclass
+from decimal import Decimal
+from math import isclose, isfinite
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
@@ -37,6 +40,7 @@ from app.schemas.homework import (
     HomeworkResultCreate,
     HomeworkResultRead,
     HomeworkSummary,
+    QuestionResultInput,
 )
 from app.services.analytics_service import recompute_student_stats
 from app.services.audit_service import add_audit_event
@@ -71,35 +75,51 @@ def _ensure_target_access(
         )
 
 
-def _student_is_targeted(session: Session, homework: Homework, student_id: int) -> bool:
-    """判断学生是否在作业目标名单中（优先使用名单快照）。"""
-    snapshot_exists = session.exec(
-        select(HomeworkStudent.id).where(
-            HomeworkStudent.homework_id == homework.id,
-            HomeworkStudent.student_id == student_id,
-        )
-    ).first() is not None
-    if snapshot_exists:
-        return True
-
-    has_any_snapshot = session.exec(
-        select(HomeworkStudent.id).where(HomeworkStudent.homework_id == homework.id)
-    ).first() is not None
-    if has_any_snapshot:
-        return False
-
+def _homework_roster(session: Session, homework: Homework) -> dict[int, int | None]:
+    """返回下发时的学生与班级；已保存的空名单同样不可变。"""
+    snapshot = dict(session.exec(
+        select(HomeworkStudent.student_id, HomeworkStudent.class_id)
+        .where(HomeworkStudent.homework_id == homework.id)
+    ).all())
+    if snapshot or session.exec(
+        select(HomeworkClass.id).where(HomeworkClass.homework_id == homework.id)
+    ).first() is not None:
+        return snapshot
     # 回退兼容尚未生成快照的历史记录
-    if student_id in (homework.student_ids or []):
-        return True
-    if not homework.class_ids:
-        return False
-    return session.exec(
-        select(ClassStudent.id).where(
-            ClassStudent.class_id.in_(homework.class_ids),
-            ClassStudent.student_id == student_id,
-            ClassStudent.left_at.is_(None),
-        )
-    ).first() is not None
+    if homework.class_ids:
+        for cid, sid in session.exec(
+            select(ClassStudent.class_id, ClassStudent.student_id).where(
+                ClassStudent.class_id.in_(homework.class_ids),
+                ClassStudent.left_at.is_(None),
+            ).order_by(ClassStudent.class_id)
+        ):
+            snapshot.setdefault(sid, cid)
+    for sid in homework.student_ids or []:
+        snapshot.setdefault(sid, None)
+    return snapshot
+
+
+def _roster_details(session: Session, homework: Homework) -> list[dict]:
+    roster = _homework_roster(session, homework)
+    if not roster:
+        return []
+    students = session.exec(
+        select(Student).where(Student.id.in_(roster)).order_by(Student.student_no)
+    ).all()
+    class_ids = {cid for cid in roster.values() if cid is not None}
+    class_names = dict(session.exec(
+        select(Class.id, Class.name).where(Class.id.in_(class_ids))
+    ).all()) if class_ids else {}
+    return [
+        {
+            "student_id": student.id,
+            "student_no": student.student_no,
+            "name": student.name,
+            "class_id": roster[student.id],
+            "class_name": class_names.get(roster[student.id]),
+        }
+        for student in students
+    ]
 
 
 def _homework_summary(homework: Homework) -> dict:
@@ -186,8 +206,8 @@ def create_homework(
             select(ClassStudent.class_id, ClassStudent.student_id).where(
                 ClassStudent.class_id.in_(class_ids),
                 ClassStudent.left_at.is_(None),
-            )
-        ).all()
+            ).order_by(ClassStudent.class_id)
+        )
         for cid, sid in class_students:
             if sid not in target_roster:
                 target_roster[sid] = cid
@@ -249,73 +269,7 @@ def get_homework(
     session: Annotated[Session, Depends(get_session)],
 ) -> dict:
     """读取有权访问的作业、名单快照、试卷题目与已录入成绩。"""
-    # 1. 目标学生快照
-    hw_students = session.exec(
-        select(HomeworkStudent).where(HomeworkStudent.homework_id == homework.id)
-    ).all()
-    target_students: list[dict] = []
-    if hw_students:
-        sids = [hs.student_id for hs in hw_students]
-        cids = [hs.class_id for hs in hw_students if hs.class_id is not None]
-        students_map = {
-            s.id: s
-            for s in session.exec(select(Student).where(Student.id.in_(sids))).all()
-        }
-        classes_map = (
-            {
-                c.id: c
-                for c in session.exec(select(Class).where(Class.id.in_(cids))).all()
-            }
-            if cids
-            else {}
-        )
-        for hs in hw_students:
-            st = students_map.get(hs.student_id)
-            if st:
-                cls = classes_map.get(hs.class_id) if hs.class_id else None
-                target_students.append(
-                    {
-                        "student_id": st.id,
-                        "student_no": st.student_no,
-                        "name": st.name,
-                        "class_id": hs.class_id,
-                        "class_name": cls.name if cls else None,
-                    }
-                )
-    else:
-        # 回退兼容
-        cids = homework.class_ids or []
-        sids = homework.student_ids or []
-        roster_map: dict[int, int | None] = {}
-        if cids:
-            active_students = session.exec(
-                select(ClassStudent.class_id, ClassStudent.student_id).where(
-                    ClassStudent.class_id.in_(cids),
-                    ClassStudent.left_at.is_(None),
-                )
-            ).all()
-            for cid, sid in active_students:
-                if sid not in roster_map:
-                    roster_map[sid] = cid
-        for sid in sids:
-            if sid not in roster_map:
-                roster_map[sid] = None
-        if roster_map:
-            st_list = session.exec(select(Student).where(Student.id.in_(list(roster_map.keys())))).all()
-            cls_list = session.exec(select(Class).where(Class.id.in_(cids))).all() if cids else []
-            cls_dict = {c.id: c for c in cls_list}
-            for st in st_list:
-                cid = roster_map.get(st.id)
-                cls = cls_dict.get(cid) if cid else None
-                target_students.append(
-                    {
-                        "student_id": st.id,
-                        "student_no": st.student_no,
-                        "name": st.name,
-                        "class_id": cid,
-                        "class_name": cls.name if cls else None,
-                    }
-                )
+    target_students = _roster_details(session, homework)
 
     # 2. 试卷题目列表
     paper_questions = session.exec(
@@ -368,6 +322,88 @@ def get_homework(
     }
 
 
+@dataclass(slots=True)
+class _QuestionGrade:
+    question: PaperQuestion
+    score: float
+    is_correct: bool
+    manual_input: QuestionResultInput | None = None
+
+
+def _paper_max_score(session: Session, paper_id: int, questions: list[PaperQuestion]) -> float:
+    if questions:
+        return float(sum(Decimal(str(question.score)) for question in questions))
+    return session.get(Paper, paper_id).total_score
+
+
+def _sum_grades(grades: list[_QuestionGrade]) -> float:
+    return float(sum(Decimal(str(grade.score)) for grade in grades))
+
+
+def _find_result(session: Session, homework_id: int, student_id: int) -> HomeworkResult | None:
+    return session.exec(
+        select(HomeworkResult).where(
+            HomeworkResult.homework_id == homework_id,
+            HomeworkResult.student_id == student_id,
+        )
+    ).first()
+
+
+def _save_result(
+    session: Session,
+    result: HomeworkResult,
+    grades: list[_QuestionGrade],
+    total_score: float,
+    max_score: float,
+    source: str,
+    user_id: int,
+) -> list[HomeworkQuestionResult]:
+    """一次提交替换该生成绩明细，行汇总与学情使用同一份数据。"""
+    result.total_score = total_score
+    result.max_score = max_score
+    result.percentage = (total_score / max_score * 100) if max_score else 0.0
+    result.result_detail = None
+    result.input_source = source
+    result.recorded_by = user_id
+    result.updated_at = utc_now()
+    if result.id is None:
+        session.add(result)
+        session.flush()
+        previous = {}
+    else:
+        previous = {
+            qr.paper_question_id: qr
+            for qr in session.exec(
+                select(HomeworkQuestionResult).where(
+                    HomeworkQuestionResult.homework_result_id == result.id
+                )
+            )
+        }
+
+    saved = []
+    for grade in grades:
+        pq = grade.question
+        qr = previous.pop(pq.id, None)
+        if qr is None:
+            qr = HomeworkQuestionResult(
+                homework_result_id=result.id,
+                paper_question_id=pq.id,
+                question_id=pq.question_id,
+            )
+        qr.score = grade.score
+        qr.max_score = pq.score
+        qr.is_correct = grade.is_correct
+        if grade.manual_input is not None:
+            for field in ("answer_text", "time_spent_seconds"):
+                if field in grade.manual_input.model_fields_set:
+                    setattr(qr, field, getattr(grade.manual_input, field))
+        session.add(qr)
+        saved.append(qr)
+    for obsolete in previous.values():
+        session.delete(obsolete)
+    return saved
+
+
 @router.post("/{homework_id}/results", response_model=HomeworkResultRead)
 def record_result(
     payload: HomeworkResultCreate,
@@ -380,34 +416,17 @@ def record_result(
     student = session.get(Student, payload.student_id)
     if student is None:
         raise HTTPException(status_code=404, detail="学生不存在")
-    if not _student_is_targeted(session, homework, student.id):
+    if student.id not in _homework_roster(session, homework):
         raise HTTPException(status_code=403, detail="该学生不在作业目标名单中")
 
     paper_questions = session.exec(
         select(PaperQuestion).where(PaperQuestion.paper_id == homework.paper_id)
     ).all()
-    pq_map = {pq.id: pq for pq in paper_questions}
+    max_score = _paper_max_score(session, homework.paper_id, paper_questions)
+    grades: list[_QuestionGrade] = []
 
-    saved_q_results: list[HomeworkQuestionResult] = []
-
-    # 1. 查找或创建 HomeworkResult 汇总记录
-    result = session.exec(
-        select(HomeworkResult).where(
-            HomeworkResult.homework_id == homework.id,
-            HomeworkResult.student_id == student.id,
-        )
-    ).first()
-    action = "update_result" if result else "create_result"
-    if result is None:
-        result = HomeworkResult(homework_id=homework.id, student_id=student.id)
-        session.add(result)
-        session.flush()
-
-    # 2. 如果提供了每题明细 question_results，由服务端严格聚合总分与满分
-    if payload.question_results is not None:
-        total_score = 0.0
-        max_score = 0.0
-        detail_json = []
+    if payload.question_results:
+        pq_map = {pq.id: pq for pq in paper_questions}
 
         # 检查是否重复传入同一道试卷题目
         seen_pqs = set()
@@ -429,66 +448,26 @@ def record_result(
                 )
 
             is_correct = qr.is_correct if qr.is_correct is not None else (qr.score >= pq.score)
-            total_score += qr.score
-            max_score += pq.score
+            grades.append(_QuestionGrade(pq, qr.score, is_correct, qr))
 
-            # upsert 到 HomeworkQuestionResult
-            existing_qr = session.exec(
-                select(HomeworkQuestionResult).where(
-                    HomeworkQuestionResult.homework_result_id == result.id,
-                    HomeworkQuestionResult.paper_question_id == pq.id,
-                )
-            ).first()
-            if existing_qr is None:
-                existing_qr = HomeworkQuestionResult(
-                    homework_result_id=result.id,
-                    paper_question_id=pq.id,
-                    question_id=pq.question_id,
-                )
-            existing_qr.score = qr.score
-            existing_qr.max_score = pq.score
-            existing_qr.is_correct = is_correct
-            existing_qr.answer_text = qr.answer_text
-            existing_qr.time_spent_seconds = qr.time_spent_seconds
-            existing_qr.recorded_at = utc_now()
-            session.add(existing_qr)
-            saved_q_results.append(existing_qr)
-
-            detail_json.append(
-                {
-                    "paper_question_id": pq.id,
-                    "question_id": pq.question_id,
-                    "score": qr.score,
-                    "max_score": pq.score,
-                    "is_correct": is_correct,
-                }
-            )
-
-        # 若未填全试卷全部题目，满分仍采用试卷快照总满分
-        paper = session.get(Paper, homework.paper_id)
-        if paper and paper.total_score:
-            max_score = paper.total_score
-
-        result.total_score = total_score
-        result.max_score = max_score if max_score > 0 else 100.0
-        result.percentage = (total_score / result.max_score * 100) if result.max_score > 0 else 0.0
-        result.result_detail = detail_json
+        total_score = _sum_grades(grades)
     else:
-        # 兼容总分录入模式
-        total = payload.total_score if payload.total_score is not None else 0.0
-        max_s = payload.max_score if payload.max_score is not None else 100.0
-        if total > max_s:
+        if payload.total_score is None:
+            raise HTTPException(status_code=422, detail="请填写小题得分或总分")
+        if payload.max_score is not None and not isclose(payload.max_score, max_score):
+            raise HTTPException(status_code=422, detail=f"满分必须与试卷满分 {max_score} 一致")
+        if payload.total_score > max_score:
             raise HTTPException(status_code=422, detail="总分不能超过满分")
-        result.total_score = total
-        result.max_score = max_s
-        result.percentage = (total / max_s * 100) if max_s > 0 else 0.0
-        result.result_detail = payload.result_detail
+        total_score = payload.total_score
 
+    result = _find_result(session, homework.id, student.id)
+    action = "update_result" if result else "create_result"
+    if result is None:
+        result = HomeworkResult(homework_id=homework.id, student_id=student.id)
     result.time_spent_minutes = payload.time_spent_minutes
-    result.teacher_comment = payload.teacher_comment
-    result.input_source = "manual"
-    result.recorded_by = current_user.id
-    result.updated_at = utc_now()
+    if "teacher_comment" in payload.model_fields_set:
+        result.teacher_comment = payload.teacher_comment
+    saved_q_results = _save_result(session, result, grades, total_score, max_score, "manual", current_user.id)
     session.add(result)
     session.flush()
 
@@ -514,45 +493,62 @@ def record_result(
 
 
 def _parse_cell_score(cell_value: object, max_score: float) -> tuple[float, bool]:
-    """
-    解析 Excel 单元格分值：同时支持数字得分版与对错版（√ / ×）。
-    返回 (score, is_correct)。
-    """
-    if cell_value is None:
-        raise ValueError("单元格为空")
-
-    if isinstance(cell_value, (int, float)):
-        val = float(cell_value)
-        if val < 0 or val > max_score:
-            raise ValueError(f"得分 {val} 超出范围 0 ~ {max_score}")
-        return val, val >= max_score
-
-    s = str(cell_value).strip()
-    if not s:
-        raise ValueError("单元格为空")
-
-    # 对错标记支持
-    tick_symbols = {"√", "对", "t", "true", "1", "正确", "pass", "y", "yes"}
-    cross_symbols = {"×", "错", "f", "false", "0", "错误", "fail", "n", "no", "x", "X"}
-
-    s_lower = s.lower()
-    if s_lower in tick_symbols:
+    """数字（包括文本格式）按分数解释；明确的对错标记转换为分数。"""
+    if isinstance(cell_value, bool):
+        return (max_score if cell_value else 0.0), cell_value
+    text = str(cell_value).strip().lower()
+    if text in {"√", "对", "t", "true", "正确", "pass", "y", "yes"}:
         return max_score, True
-    if s_lower in cross_symbols:
+    if text in {"×", "错", "f", "false", "错误", "fail", "n", "no", "x"}:
         return 0.0, False
-
-    # 尝试纯数字解析
     try:
-        val = float(s)
-        if val < 0 or val > max_score:
-            raise ValueError(f"得分 {val} 超出范围 0 ~ {max_score}")
-        return val, val >= max_score
-    except ValueError as err:
-        raise ValueError(f"无法识别的分数或对错标记: {s}") from err
+        score = float(text)
+    except ValueError as error:
+        raise ValueError(f"无法识别的分数或对错标记: {cell_value}") from error
+    if not isfinite(score) or not 0 <= score <= max_score:
+        raise ValueError(f"得分必须在 0 到 {max_score} 之间")
+    return score, score == max_score
+
+
+def _has_value(value: object) -> bool:
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
+_QUESTION_HEADER = re.compile(r"第\s*(\d+)\s*题(?:\s*[（(][^)）]*[)）])?(?:\s*\[ID:(\d+)])?")
+
+
+def _import_columns(
+    headers: list[str], questions: list[PaperQuestion]
+) -> tuple[dict[str, int], dict[int, PaperQuestion]]:
+    by_id = {pq.id: pq for pq in questions}
+    by_order = {pq.display_order: pq for pq in questions}
+    general: dict[str, int] = {}
+    graded: dict[int, PaperQuestion] = {}
+    seen_ids: set[int] = set()
+    for index, header in enumerate(headers):
+        if header in {"学号", "姓名", "总分", "用时", "用时(分钟)"}:
+            key = "用时" if header == "用时(分钟)" else header
+            if key in general:
+                raise HTTPException(status_code=400, detail=f"Excel 表头列「{header}」重复")
+            general[key] = index
+        elif match := _QUESTION_HEADER.fullmatch(header):
+            order, question_id = match.groups()
+            question = by_id.get(int(question_id)) if question_id else by_order.get(int(order))
+            if question is None:
+                raise HTTPException(status_code=400, detail=f"Excel 表头列「{header}」不属于本试卷")
+            if question.id in seen_ids:
+                raise HTTPException(status_code=400, detail=f"Excel 表头重复绑定「{header}」对应的试卷题目")
+            graded[index] = question
+            seen_ids.add(question.id)
+    if not general.keys() >= {"学号", "姓名"}:
+        raise HTTPException(status_code=400, detail="Excel 至少需要包含列：学号、姓名")
+    if not graded and "总分" not in general:
+        raise HTTPException(status_code=400, detail="Excel 至少需要包含一列试卷题目或总分")
+    return general, graded
 
 
 @router.post("/{homework_id}/import-results", response_model=ImportSummary)
-async def import_results(
+def import_results(
     request: Request,
     homework: Annotated[Homework, Depends(require_homework_access)],
     session: Annotated[Session, Depends(get_session)],
@@ -567,36 +563,25 @@ async def import_results(
     4. 导入后自动触发受影响学生的学情重算；
     5. 返回行列级错误摘要。
     """
-    content = await file.read()
+    file.file.seek(0)
     try:
-        workbook = load_workbook(io.BytesIO(content))
+        workbook = load_workbook(file.file)
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"无法读取 Excel: {error}") from error
     worksheet = workbook.active
-    headers = [cell.value for cell in worksheet[1]]
-    if "学号" not in headers or "姓名" not in headers:
-        raise HTTPException(status_code=400, detail="Excel 至少需要包含列：学号、姓名")
-    columns = {str(header).strip(): index for index, header in enumerate(headers) if header is not None}
+    headers = [str(cell.value).strip() if cell.value is not None else "" for cell in worksheet[1]]
 
     # 加载试卷全部题目
-    paper = session.get(Paper, homework.paper_id)
     paper_questions = session.exec(
         select(PaperQuestion)
         .where(PaperQuestion.paper_id == homework.paper_id)
         .order_by(PaperQuestion.display_order)
     ).all()
-    paper_max_score = paper.total_score if paper and paper.total_score else 100.0
-
-    # 建立表头列与 PaperQuestion 的对应关系
-    # 匹配规则：如表头包含 "第1题", "第 1 题", "第1题(5分)", 匹配 display_order == 1
-    col_to_pq: dict[int, PaperQuestion] = {}
-    for header, col_idx in columns.items():
-        match = re.search(r"第\s*(\d+)\s*题", header)
-        if match:
-            order = int(match.group(1))
-            pq = next((p for p in paper_questions if p.display_order == order), None)
-            if pq:
-                col_to_pq[col_idx] = pq
+    max_score = _paper_max_score(session, homework.paper_id, paper_questions)
+    columns, col_to_pq = _import_columns(headers, paper_questions)
+    roster = _homework_roster(session, homework)
+    total_column = columns.get("总分")
+    time_column = columns.get("用时")
 
     created = 0
     updated = 0
@@ -607,9 +592,18 @@ async def import_results(
         worksheet.iter_rows(min_row=2, values_only=True), start=2
     ):
         raw_no = row[columns["学号"]]
-        if raw_no is None or not str(raw_no).strip():
+        raw_name = row[columns["姓名"]]
+        raw_total = row[total_column] if total_column is not None else None
+        raw_time = row[time_column] if time_column is not None else None
+        graded_cells = [(index, pq, row[index]) for index, pq in col_to_pq.items() if _has_value(row[index])]
+        if not graded_cells and not _has_value(raw_total) and not _has_value(raw_time):
+            # 名单模板常常只填部分学生的成绩，空白成绩行不是错误。
             continue
-
+        if not _has_value(raw_no):
+            errors.append(ImportErrorItem(
+                row=row_index, column="学号", code="missing_student_no", message="请填写学号",
+            ))
+            continue
         student_no = str(raw_no).strip()
         student = session.exec(
             select(Student).where(Student.student_no == student_no)
@@ -625,7 +619,12 @@ async def import_results(
             )
             continue
 
-        raw_name = row[columns["姓名"]]
+        if student.id not in roster:
+            errors.append(ImportErrorItem(
+                row=row_index, column="学号", code="student_forbidden",
+                message="该生不在作业名单快照中",
+            ))
+            continue
         if raw_name is None or str(raw_name).strip() != student.name:
             errors.append(
                 ImportErrorItem(
@@ -637,132 +636,48 @@ async def import_results(
             )
             continue
 
-        if not _student_is_targeted(session, homework, student.id):
-            errors.append(
-                ImportErrorItem(
-                    row=row_index,
-                    column="学号",
-                    code="student_forbidden",
-                    message="无权为该学生录入此作业成绩或该生不在名单快照中",
-                )
-            )
-            continue
-
-        # 解析小题得分
-        has_question_columns = len(col_to_pq) > 0
-        parsed_q_scores: list[tuple[PaperQuestion, float, bool]] = []
-        row_has_error = False
-
-        if has_question_columns:
-            for col_idx, pq in col_to_pq.items():
-                cell_val = row[col_idx] if col_idx < len(row) else None
-                if cell_val is None or str(cell_val).strip() == "":
-                    continue
-                try:
-                    score, is_correct = _parse_cell_score(cell_val, pq.score)
-                    parsed_q_scores.append((pq, score, is_correct))
-                except Exception as ex:
-                    errors.append(
-                        ImportErrorItem(
-                            row=row_index,
-                            column=headers[col_idx] or f"第{col_idx+1}列",
-                            code="invalid_question_score",
-                            message=str(ex),
-                        )
-                    )
-                    row_has_error = True
-                    break
-
-        if row_has_error:
-            continue
-
-        # 计算总分与满分
-        if parsed_q_scores:
-            total_score = sum(s for _, s, _ in parsed_q_scores)
-            max_score = paper_max_score
-        elif "总分" in columns and row[columns["总分"]] is not None:
-            try:
-                total_score = float(row[columns["总分"]])
-                max_score = paper_max_score
-                if total_score < 0 or total_score > max_score:
+        column = "总分"
+        code = "invalid_total_score"
+        grades: list[_QuestionGrade] = []
+        try:
+            if graded_cells:
+                code = "invalid_question_score"
+                for index, question, value in graded_cells:
+                    column = headers[index]
+                    score, is_correct = _parse_cell_score(value, question.score)
+                    grades.append(_QuestionGrade(question, score, is_correct))
+                total_score = _sum_grades(grades)
+            elif _has_value(raw_total):
+                total_score = float(raw_total)
+                if not isfinite(total_score) or not 0 <= total_score <= max_score:
                     raise ValueError(f"总分必须在 0 到 {max_score} 之间")
-            except Exception as ex:
-                errors.append(
-                    ImportErrorItem(
-                        row=row_index,
-                        column="总分",
-                        code="invalid_total_score",
-                        message=str(ex),
-                    )
-                )
-                continue
-        else:
-            errors.append(
-                ImportErrorItem(
-                    row=row_index,
-                    column="总分",
-                    code="missing_scores",
-                    message="未填写任何小题得分或总分",
-                )
-            )
+            else:
+                code = "missing_scores"
+                raise ValueError("未填写任何小题得分或总分")
+
+            minutes = None
+            if _has_value(raw_time):
+                code = "invalid_time_spent"
+                column = headers[time_column]
+                time_value = float(raw_time)
+                if not time_value.is_integer() or time_value < 0 or time_value >= 2**63:
+                    raise ValueError("用时必须是非负整数")
+                minutes = int(time_value)
+        except (TypeError, ValueError, OverflowError) as error:
+            errors.append(ImportErrorItem(row=row_index, column=column, code=code, message=str(error)))
             continue
 
-        # 幂等查找或创建 HomeworkResult
-        result = session.exec(
-            select(HomeworkResult).where(
-                HomeworkResult.homework_id == homework.id,
-                HomeworkResult.student_id == student.id,
-            )
-        ).first()
+        result = _find_result(session, homework.id, student.id)
 
         if result is None:
             result = HomeworkResult(homework_id=homework.id, student_id=student.id)
-            session.add(result)
-            session.flush()
             created += 1
         else:
             updated += 1
 
-        result.total_score = total_score
-        result.max_score = max_score
-        result.percentage = (total_score / max_score * 100) if max_score > 0 else 0.0
-        result.input_source = "excel"
-        result.recorded_by = current_user.id
-        result.updated_at = utc_now()
-
-        detail_json = []
-        # 保存 HomeworkQuestionResult
-        for pq, score, is_correct in parsed_q_scores:
-            existing_qr = session.exec(
-                select(HomeworkQuestionResult).where(
-                    HomeworkQuestionResult.homework_result_id == result.id,
-                    HomeworkQuestionResult.paper_question_id == pq.id,
-                )
-            ).first()
-            if existing_qr is None:
-                existing_qr = HomeworkQuestionResult(
-                    homework_result_id=result.id,
-                    paper_question_id=pq.id,
-                    question_id=pq.question_id,
-                )
-            existing_qr.score = score
-            existing_qr.max_score = pq.score
-            existing_qr.is_correct = is_correct
-            existing_qr.recorded_at = utc_now()
-            session.add(existing_qr)
-            detail_json.append(
-                {
-                    "paper_question_id": pq.id,
-                    "question_id": pq.question_id,
-                    "score": score,
-                    "max_score": pq.score,
-                    "is_correct": is_correct,
-                }
-            )
-
-        if detail_json:
-            result.result_detail = detail_json
-        session.add(result)
+        if minutes is not None:
+            result.time_spent_minutes = minutes
+        _save_result(session, result, grades, total_score, max_score, "excel", current_user.id)
         affected_students.add(student.id)
 
     session.flush()
@@ -807,48 +722,15 @@ def download_result_template(
 
     # 表头设计：学号、姓名、班级、各小题（标明满分）、总分、用时
     headers = ["学号", "姓名", "班级"]
-    headers.extend(f"第{question.display_order}题({question.score}分)" for question in questions)
+    headers.extend(
+        f"第{question.display_order}题({question.score}分) [ID:{question.id}]" for question in questions
+    )
     headers.extend(["总分", "用时(分钟)"])
     worksheet.append(headers)
 
     # 预填目标名单快照中的学生
-    hw_students = session.exec(
-        select(HomeworkStudent).where(HomeworkStudent.homework_id == homework.id)
-    ).all()
-    if hw_students:
-        sids = [hs.student_id for hs in hw_students]
-        cids = [hs.class_id for hs in hw_students if hs.class_id is not None]
-        st_map = {
-            s.id: s
-            for s in session.exec(select(Student).where(Student.id.in_(sids))).all()
-        }
-        cls_map = (
-            {
-                c.id: c
-                for c in session.exec(select(Class).where(Class.id.in_(cids))).all()
-            }
-            if cids
-            else {}
-        )
-        for hs in hw_students:
-            st = st_map.get(hs.student_id)
-            if st:
-                cls = cls_map.get(hs.class_id) if hs.class_id else None
-                row = [
-                    st.student_no or "",
-                    st.name,
-                    cls.name if cls else "",
-                ]
-                # 小题分留空待填
-                row.extend([""] * len(questions))
-                row.extend(["", ""])
-                worksheet.append(row)
-    else:
-        # 无名单快照时输出示例行
-        sample_row = ["2024001", "示例学生", "七(1)班"]
-        sample_row.extend([q.score for q in questions])
-        sample_row.extend([100, 60])
-        worksheet.append(sample_row)
+    for student in _roster_details(session, homework):
+        worksheet.append([student["student_no"], student["name"], student["class_name"]])
 
     buffer = io.BytesIO()
     workbook.save(buffer)

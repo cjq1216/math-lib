@@ -14,7 +14,7 @@ from app.models.homework import (
 )
 from app.models.knowledge_point import KnowledgePoint
 from app.models.media import MediaResource, MediaUsageType, QuestionMedia
-from app.models.paper import Paper, PaperQuestion, PaperStatus
+from app.models.paper import Paper, PaperQuestion, PaperQuestionMedia, PaperStatus
 from app.models.question import (
     Question,
     QuestionAnswer,
@@ -48,6 +48,7 @@ __all__ = [
     "MediaUsageType",
     "Paper",
     "PaperQuestion",
+    "PaperQuestionMedia",
     "PaperStatus",
     "Homework",
     "HomeworkClass",

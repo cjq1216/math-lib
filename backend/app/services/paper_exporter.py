@@ -1,30 +1,102 @@
 """试卷真实导出引擎（Markdown 与 Word .docx 格式排版渲染）。
 
 特性：
-1. 100% 读取 PaperQuestion 快照字段（stem_snapshot, answer_snapshot, analysis_snapshot, options_snapshot），绝不回查实时题库；
-2. Markdown 导出包含卷头、作答信息横线、大题分类、小题题干、选项、参考答案速查表及详细解析页；
-3. Word (.docx) 导出支持标准 A4 页面排版、各级标题样式、小题分值标注、本地配图自动解析嵌入、分页符隔离试题区与《参考答案与解析》；
+1. 仅读取试卷题目快照，不回查实时题库；
+2. Markdown 导出包含题面、选项、参考答案速查表及详细解析页；
+3. Word (.docx) 额外支持嵌入本地配图与分隔试题、答案区；
 4. 导出直接输出字节流，支持直接通过 HTTP 文件附件下载（Content-Disposition）。
 """
 
 from __future__ import annotations
 
 import io
-import re
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
+from itertools import groupby
 from pathlib import Path
 
 import docx
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.image.exceptions import (
+    InvalidImageStreamError,
+    UnexpectedEndOfFileError,
+    UnrecognizedImageError,
+)
 from docx.shared import Inches, Pt, RGBColor
+from docx.text.paragraph import Paragraph
+from docx.text.run import Run
+from PIL import Image
 
 from app.core.config import settings
-from app.models.paper import Paper, PaperQuestion
+from app.models.media import MediaUsageType
+from app.models.paper import Paper, PaperQuestion, PaperQuestionMedia
+from app.services.paper_snapshot import MARKDOWN_IMAGE, media_storage_path, snapshot_media_markdown
 
-_RE_MARKDOWN_IMAGE = re.compile(r"!\[(.*?)\]\((.*?)\)")
+SnapshotMedia = Mapping[int, Sequence[PaperQuestionMedia]]
 
 
-def export_markdown(paper: Paper, questions: list[PaperQuestion]) -> str:
+def _score_text(score: float | Decimal) -> str:
+    return format(Decimal(str(score)).normalize(), "f")
+
+
+def _section_score(questions: list[PaperQuestion]) -> str:
+    return _score_text(sum((Decimal(str(q.score)) for q in questions), Decimal(0)))
+
+
+def _stem_parts(question: PaperQuestion) -> list[str]:
+    parts = [question.stem_snapshot]
+    for sub in (question.details_snapshot or {}).get("sub_questions", ()):
+        score = f"（{_score_text(sub['score'])} 分）" if sub["score"] else ""
+        parts.append(f"{sub['label']}{score} {sub['stem'] or ''}".rstrip())
+    return parts
+
+
+def _answer_parts(question: PaperQuestion) -> list[str]:
+    parts = [question.answer_snapshot] if question.answer_snapshot else []
+    details = question.details_snapshot or {}
+    for blank, group in groupby(details.get("answers", ()), key=lambda row: row["blank_index"]):
+        rows = list(group)
+        answers = [row["answer_text"] for row in rows if row["is_primary"]]
+        if not answers:
+            answers = [row["answer_text"] for row in rows]
+        parts.append(f"第 {blank} 空：{' / '.join(dict.fromkeys(answers))}")
+    parts.extend(
+        f"{sub['label']} {sub['answer']}"
+        for sub in details.get("sub_questions", ()) if sub["answer"]
+    )
+    return parts
+
+
+def _analysis_parts(question: PaperQuestion) -> list[str]:
+    parts = [question.analysis_snapshot] if question.analysis_snapshot else []
+    parts.extend(
+        f"{sub['label']} {sub['analysis']}"
+        for sub in (question.details_snapshot or {}).get("sub_questions", ()) if sub["analysis"]
+    )
+    return parts
+
+
+def _related_images(
+    media: Sequence[PaperQuestionMedia], *usages: MediaUsageType
+) -> list[str]:
+    return [snapshot_media_markdown(item) for item in media if item.usage_type in usages]
+
+
+def _table_cell(text: str) -> str:
+    return " ".join(text.splitlines()).replace("|", r"\|")
+
+
+def _section_name(question: PaperQuestion) -> str:
+    return question.section or "试题部分"
+
+
+def export_markdown(
+    paper: Paper,
+    questions: list[PaperQuestion],
+    *,
+    media_by_question: SnapshotMedia | None = None,
+) -> str:
     """导出试卷为标准 Markdown 文本格式。"""
     lines: list[str] = []
 
@@ -36,7 +108,7 @@ def export_markdown(paper: Paper, questions: list[PaperQuestion]) -> str:
         lines.append(desc)
         lines.append("")
     lines.append(
-        f"**满分**：{paper.total_score} 分 &nbsp;|&nbsp; **考试时间**：{paper.duration_minutes} 分钟"
+        f"**满分**：{_score_text(paper.total_score)} 分 &nbsp;|&nbsp; **考试时间**：{paper.duration_minutes} 分钟"
     )
     lines.append("")
     lines.append("班级：__________________ &nbsp;&nbsp;&nbsp;&nbsp; 姓名：__________________ &nbsp;&nbsp;&nbsp;&nbsp; 考号：__________________")
@@ -44,24 +116,23 @@ def export_markdown(paper: Paper, questions: list[PaperQuestion]) -> str:
     lines.append("---")
     lines.append("")
 
-    # 2. 试题部分（按大题 section 分组）
-    sections_map: dict[str, list[PaperQuestion]] = {}
-    for pq in questions:
-        sec = pq.section or "试题部分"
-        sections_map.setdefault(sec, []).append(pq)
-
-    for sec_name, sec_questions in sections_map.items():
-        sec_total_score = sum(q.score for q in sec_questions)
-        lines.append(f"## {sec_name}（共 {len(sec_questions)} 题，共 {sec_total_score:.1f} 分）")
+    media_by_question = media_by_question or {}
+    for sec_name, group in groupby(questions, key=_section_name):
+        sec_questions = list(group)
+        lines.append(f"## {sec_name}（共 {len(sec_questions)} 题，共 {_section_score(sec_questions)} 分）")
         lines.append("")
 
         for q in sec_questions:
-            lines.append(f"**{q.display_order}.** ({q.score:.1f}分) {q.stem_snapshot}")
-            lines.append("")
+            media = media_by_question.get(q.id, ())
+            stem, *sub_stems = _stem_parts(q)
+            lines.extend((f"**{q.display_order}.** ({_score_text(q.score)}分) {stem}", ""))
+            for part in (*sub_stems, *_related_images(media, MediaUsageType.STEM)):
+                lines.extend((part, ""))
             if q.options_snapshot:
-                for opt in q.options_snapshot:
-                    lines.append(f"- {opt}")
+                lines.extend(f"- {opt}" for opt in q.options_snapshot)
                 lines.append("")
+            for image in _related_images(media, MediaUsageType.OPTION, MediaUsageType.ATTACHMENT):
+                lines.extend((image, ""))
 
     # 3. 答案与解析分割线
     lines.append("---")
@@ -75,20 +146,22 @@ def export_markdown(paper: Paper, questions: list[PaperQuestion]) -> str:
     lines.append("| 题号 | 大题归属 | 满分 | 参考答案 |")
     lines.append("|:---:|:---|:---:|:---|")
     for q in questions:
-        ans_text = (q.answer_snapshot or "略").replace("\n", " ").replace("|", "\\|")
-        lines.append(f"| {q.display_order} | {q.section or '-'} | {q.score:.1f} | {ans_text} |")
+        ans_text = _table_cell("；".join(_answer_parts(q)) or "略")
+        section = _table_cell(q.section or "-")
+        lines.append(f"| {q.display_order} | {section} | {_score_text(q.score)} | {ans_text} |")
     lines.append("")
 
     # 5. 详细解析
     lines.append("## 二、试题详细解析")
     lines.append("")
     for q in questions:
-        lines.append(f"### 第 {q.display_order} 题 ({q.score:.1f}分)")
-        lines.append(f"**【参考答案】**：{q.answer_snapshot or '略'}")
-        lines.append("")
-        lines.append("**【解题思路与解析】**：")
-        lines.append(f"{q.analysis_snapshot or '略'}")
-        lines.append("")
+        lines.append(f"### 第 {q.display_order} 题 ({_score_text(q.score)}分)")
+        lines.extend(("**【参考答案】**：", "", "\n\n".join(_answer_parts(q)) or "略", ""))
+        lines.extend(("**【解题思路与解析】**：", ""))
+        analysis = _analysis_parts(q) + _related_images(
+            media_by_question.get(q.id, ()), MediaUsageType.ANALYSIS
+        )
+        lines.extend(("\n\n".join(analysis) or "略", ""))
 
     return "\n".join(lines)
 
@@ -97,6 +170,8 @@ def export_docx(
     paper: Paper,
     questions: list[PaperQuestion],
     media_root: str | Path | None = None,
+    *,
+    media_by_question: SnapshotMedia | None = None,
 ) -> bytes:
     """导出试卷为高质量排版的 Word (.docx) 文档。"""
     doc = docx.Document()
@@ -122,25 +197,22 @@ def export_docx(
     info_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     info_p.paragraph_format.space_after = Pt(14)
     info_run = info_p.add_run(
-        f"满分：{paper.total_score:.1f}分   考试时长：{paper.duration_minutes}分钟   "
+        f"满分：{_score_text(paper.total_score)}分   考试时长：{paper.duration_minutes}分钟   "
         "班级：___________   姓名：___________   考号：___________"
     )
     info_run.font.size = Pt(10.5)
 
-    # 3. 试题部分
-    sections_map: dict[str, list[PaperQuestion]] = {}
-    for pq in questions:
-        sec = pq.section or "试题部分"
-        sections_map.setdefault(sec, []).append(pq)
+    if paper.description:
+        doc.add_paragraph(paper.description)
 
-    m_root = Path(media_root or settings.media_root)
-
-    for sec_name, sec_questions in sections_map.items():
-        sec_total_score = sum(q.score for q in sec_questions)
+    media_by_question = media_by_question or {}
+    m_root = Path(media_root or settings.media_root).resolve()
+    for sec_name, group in groupby(questions, key=_section_name):
+        sec_questions = list(group)
         sec_p = doc.add_paragraph()
         sec_p.paragraph_format.space_before = Pt(10)
         sec_p.paragraph_format.space_after = Pt(4)
-        sec_run = sec_p.add_run(f"{sec_name}（共 {len(sec_questions)} 题，共 {sec_total_score:.1f} 分）")
+        sec_run = sec_p.add_run(f"{sec_name}（共 {len(sec_questions)} 题，共 {_section_score(sec_questions)} 分）")
         sec_run.font.size = Pt(13)
         sec_run.font.bold = True
         sec_run.font.color.rgb = RGBColor(0x1F, 0x29, 0x37)
@@ -152,46 +224,28 @@ def export_docx(
             qp.paragraph_format.space_after = Pt(2)
             qp.paragraph_format.line_spacing = 1.25
 
-            order_run = qp.add_run(f"{q.display_order}. ({q.score:.1f}分) ")
+            order_run = qp.add_run(f"{q.display_order}. ({_score_text(q.score)}分) ")
             order_run.font.bold = True
             order_run.font.size = Pt(11)
 
-            # 过滤提取题干中的图片标签与正文
-            stem_text = q.stem_snapshot
-            image_urls = _RE_MARKDOWN_IMAGE.findall(stem_text)
-            clean_stem = _RE_MARKDOWN_IMAGE.sub("", stem_text).strip()
+            stem, *sub_stems = _stem_parts(q)
+            _add_rich_text(qp, stem, m_root, 11)
+            for sub_stem in sub_stems:
+                _add_rich_text(doc.add_paragraph(), sub_stem, m_root, 11)
 
-            stem_run = qp.add_run(clean_stem)
-            stem_run.font.size = Pt(11)
+            media = media_by_question.get(q.id, ())
+            for image in _related_images(media, MediaUsageType.STEM):
+                _add_rich_text(doc.add_paragraph(), image, m_root, 10.5)
 
-            # 插入选项
-            if q.options_snapshot:
-                for opt in q.options_snapshot:
-                    opt_p = doc.add_paragraph()
-                    opt_p.paragraph_format.left_indent = Inches(0.25)
-                    opt_p.paragraph_format.space_before = Pt(1)
-                    opt_p.paragraph_format.space_after = Pt(1)
-                    opt_run = opt_p.add_run(opt)
-                    opt_run.font.size = Pt(10.5)
+            for opt in q.options_snapshot or ():
+                opt_p = doc.add_paragraph()
+                opt_p.paragraph_format.left_indent = Inches(0.25)
+                opt_p.paragraph_format.space_before = Pt(1)
+                opt_p.paragraph_format.space_after = Pt(1)
+                _add_rich_text(opt_p, opt, m_root, 10.5)
 
-            # 插入题干配图
-            for alt, img_url in image_urls:
-                img_path = _resolve_local_image_path(img_url, m_root)
-                if img_path and img_path.is_file():
-                    try:
-                        pic_p = doc.add_paragraph()
-                        pic_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                        pic_p.paragraph_format.space_before = Pt(4)
-                        pic_p.paragraph_format.space_after = Pt(4)
-                        doc.add_picture(str(img_path), width=Inches(3.2))
-                        if alt:
-                            cap_p = doc.add_paragraph()
-                            cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            cap_run = cap_p.add_run(f"图：{alt}")
-                            cap_run.font.size = Pt(9)
-                            cap_run.font.italic = True
-                    except Exception:
-                        pass
+            for image in _related_images(media, MediaUsageType.OPTION, MediaUsageType.ATTACHMENT):
+                _add_rich_text(doc.add_paragraph(), image, m_root, 10.5)
 
     # 4. 插入分页符，隔离答案与解析
     doc.add_page_break()
@@ -228,8 +282,11 @@ def export_docx(
         row_cells = table.add_row().cells
         row_cells[0].text = str(q.display_order)
         row_cells[1].text = q.section or "-"
-        row_cells[2].text = f"{q.score:.1f}"
-        row_cells[3].text = q.answer_snapshot or "略"
+        row_cells[2].text = _score_text(q.score)
+        row_cells[3].text = "；".join(
+            MARKDOWN_IMAGE.sub(lambda match: f"[配图：{match[1] or match[2]}]", answer)
+            for answer in _answer_parts(q)
+        ) or "略"
         for i in range(4):
             row_cells[i].vertical_alignment = WD_ALIGN_VERTICAL.CENTER
             for p in row_cells[i].paragraphs:
@@ -250,7 +307,7 @@ def export_docx(
         qp = doc.add_paragraph()
         qp.paragraph_format.space_before = Pt(6)
         qp.paragraph_format.space_after = Pt(2)
-        q_run = qp.add_run(f"第 {q.display_order} 题 ({q.score:.1f}分)")
+        q_run = qp.add_run(f"第 {q.display_order} 题 ({_score_text(q.score)}分)")
         q_run.font.bold = True
         q_run.font.size = Pt(10.5)
 
@@ -261,8 +318,7 @@ def export_docx(
         a_lbl = ap.add_run("【参考答案】 ")
         a_lbl.font.bold = True
         a_lbl.font.size = Pt(10)
-        a_val = ap.add_run(q.answer_snapshot or "略")
-        a_val.font.size = Pt(10)
+        _add_rich_text(ap, "\n".join(_answer_parts(q)) or "略", m_root, 10)
 
         exp_p = doc.add_paragraph()
         exp_p.paragraph_format.left_indent = Inches(0.2)
@@ -271,8 +327,10 @@ def export_docx(
         exp_lbl = exp_p.add_run("【解题思路】 ")
         exp_lbl.font.bold = True
         exp_lbl.font.size = Pt(10)
-        exp_val = exp_p.add_run(q.analysis_snapshot or "略")
-        exp_val.font.size = Pt(10)
+        analysis = _analysis_parts(q) + _related_images(
+            media_by_question.get(q.id, ()), MediaUsageType.ANALYSIS
+        )
+        _add_rich_text(exp_p, "\n".join(analysis) or "略", m_root, 10)
 
     # 保存文档到内存流
     file_stream = io.BytesIO()
@@ -280,20 +338,38 @@ def export_docx(
     return file_stream.getvalue()
 
 
-def _resolve_local_image_path(img_url: str, media_root: Path) -> Path | None:
-    """尝试将图片 URL 或路径解析为本地物理文件。"""
-    if not img_url:
-        return None
-    # 提取 /static/ 后面的相对路径
-    clean_url = img_url.split("?")[0]
-    if "/static/" in clean_url:
-        rel_path = clean_url.split("/static/", 1)[1]
-        p = media_root / rel_path
-        if p.exists():
-            return p
-    # 直接在 media_root 下匹配
-    filename = Path(clean_url).name
-    matches = list(media_root.rglob(filename))
-    if matches:
-        return matches[0]
-    return None
+def _add_rich_text(paragraph: Paragraph, text: str, media_root: Path, font_size: float) -> None:
+    last = 0
+    for match in MARKDOWN_IMAGE.finditer(text):
+        if match.start() > last:
+            paragraph.add_run(text[last:match.start()]).font.size = Pt(font_size)
+        alt, url = match.groups()
+        relative = media_storage_path(url)
+        path = (media_root / relative).resolve() if relative else None
+        run = paragraph.add_run()
+        run.font.size = Pt(font_size)
+        if path and path.is_relative_to(media_root) and path.is_file():
+            try:
+                _add_picture(run, path)
+                if alt:
+                    run.add_text(f"（{alt}）")
+                last = match.end()
+                continue
+            except (OSError, InvalidImageStreamError, UnexpectedEndOfFileError):
+                pass
+        run.add_text(f"[配图：{alt or url}]")
+        last = match.end()
+    if last < len(text):
+        paragraph.add_run(text[last:]).font.size = Pt(font_size)
+
+
+def _add_picture(run: Run, path: Path) -> None:
+    try:
+        run.add_picture(str(path), width=Inches(3.2))
+    except UnrecognizedImageError:
+        # WebP 等由 Pillow 解码为 Word 支持的 PNG。
+        converted = io.BytesIO()
+        with Image.open(path) as image:
+            image.save(converted, format="PNG")
+        converted.seek(0)
+        run.add_picture(converted, width=Inches(3.2))

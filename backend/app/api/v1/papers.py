@@ -1,16 +1,18 @@
 """试卷 CRUD、智能组卷、题目微调与真实文件导出路由。"""
 
+from collections import defaultdict
+from decimal import Decimal
 from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from app.core.database import get_session
 from app.core.datetime_utils import utc_now
 from app.core.dependencies import get_current_user
-from app.models.paper import Paper, PaperQuestion, PaperStatus
-from app.models.question import Question
+from app.models.paper import Paper, PaperQuestion, PaperQuestionMedia, PaperStatus
+from app.models.question import Question, QuestionKnowledge, QuestionType
 from app.models.user import User
 from app.schemas.common import IdResponse, OkResponse
 from app.schemas.paper import (
@@ -34,6 +36,7 @@ from app.services.paper_generator import (
 from app.services.paper_generator import (
     generate_paper as run_generate_paper,
 )
+from app.services.paper_snapshot import capture_paper_snapshots, clear_snapshot_media
 
 router = APIRouter()
 
@@ -236,11 +239,20 @@ def export_paper_file(
         .where(PaperQuestion.paper_id == paper_id)
         .order_by(PaperQuestion.display_order, PaperQuestion.id)
     ).all()
+    media_rows = session.exec(
+        select(PaperQuestionMedia)
+        .join(PaperQuestion, PaperQuestion.id == PaperQuestionMedia.paper_question_id)
+        .where(PaperQuestion.paper_id == paper_id, PaperQuestionMedia.usage_type.is_not(None))
+        .order_by(PaperQuestionMedia.id)
+    )
+    media_by_question = defaultdict(list)
+    for media in media_rows:
+        media_by_question[media.paper_question_id].append(media)
 
     clean_title = re_clean_filename(paper.title)
 
     if format == "markdown":
-        md_text = export_markdown(paper, questions)
+        md_text = export_markdown(paper, questions, media_by_question=media_by_question)
         filename = f"{clean_title}.md"
         encoded_filename = quote(filename)
         add_audit_event(
@@ -260,7 +272,7 @@ def export_paper_file(
         )
 
     # Word (.docx) 导出
-    docx_bytes = export_docx(paper, questions)
+    docx_bytes = export_docx(paper, questions, media_by_question=media_by_question)
     filename = f"{clean_title}.docx"
     encoded_filename = quote(filename)
     add_audit_event(
@@ -283,6 +295,20 @@ def export_paper_file(
 # ===== 试卷题目微调接口（改分、替换、删除、排序、添加） =====
 
 
+def _read_paper_questions(session: Session, paper_id: int) -> list[PaperQuestion]:
+    return list(session.exec(
+        select(PaperQuestion)
+        .where(PaperQuestion.paper_id == paper_id)
+        .order_by(PaperQuestion.display_order, PaperQuestion.id)
+    ))
+
+
+def _update_paper_totals(paper: Paper, questions: list[PaperQuestion]) -> None:
+    paper.question_count = len(questions)
+    paper.total_score = float(sum(Decimal(str(q.score)) for q in questions))
+    paper.updated_at = utc_now()
+
+
 @router.put("/{paper_id}/questions/reorder", response_model=OkResponse)
 def reorder_paper_questions(
     paper_id: int,
@@ -296,11 +322,16 @@ def reorder_paper_questions(
     if paper is None:
         raise HTTPException(status_code=404, detail="试卷不存在")
 
-    for item in payload.items:
-        pq = session.get(PaperQuestion, item.paper_question_id)
-        if pq and pq.paper_id == paper_id:
-            pq.display_order = item.display_order
-            session.add(pq)
+    questions = {row.id: row for row in _read_paper_questions(session, paper_id)}
+    moves = {item.paper_question_id: item.display_order for item in payload.items}
+    if moves.keys() - questions.keys():
+        raise HTTPException(status_code=404, detail="试卷题目不存在")
+    if len(moves) != len(payload.items) or set(
+        moves.get(q.id, q.display_order) for q in questions.values()
+    ) != set(range(1, len(questions) + 1)):
+        raise HTTPException(status_code=422, detail="题号必须连续且不能重复")
+    for pq_id, order in moves.items():
+        questions[pq_id].display_order = order
 
     paper.updated_at = utc_now()
     session.add(paper)
@@ -337,16 +368,18 @@ def update_paper_question(
         raise HTTPException(status_code=404, detail="试卷题目不存在")
 
     updates = payload.model_dump(exclude_unset=True)
+    questions = _read_paper_questions(session, paper_id)
+    if "display_order" in updates:
+        new_order = updates["display_order"]
+        if new_order > len(questions):
+            raise HTTPException(status_code=422, detail="题号不能超出试卷题量")
+        questions.remove(pq)
+        questions.insert(new_order - 1, pq)
+        for order, question in enumerate(questions, start=1):
+            question.display_order = order
     for field, value in updates.items():
         setattr(pq, field, value)
-    session.add(pq)
-    session.flush()
-
-    # 重新计算试卷总分
-    all_pqs = session.exec(select(PaperQuestion).where(PaperQuestion.paper_id == paper_id)).all()
-    paper.total_score = round(sum(q.score for q in all_pqs), 1)
-    paper.updated_at = utc_now()
-    session.add(paper)
+    _update_paper_totals(paper, questions)
 
     add_audit_event(
         session,
@@ -377,25 +410,19 @@ def remove_paper_question(
     pq = session.get(PaperQuestion, paper_question_id)
     if pq is None or pq.paper_id != paper_id:
         raise HTTPException(status_code=404, detail="试卷题目不存在")
+    clear_snapshot_media(session, pq.id)
 
     session.delete(pq)
     session.flush()
 
     # 重排后续题号并更新总分
-    remaining_pqs = session.exec(
-        select(PaperQuestion)
-        .where(PaperQuestion.paper_id == paper_id)
-        .order_by(PaperQuestion.display_order, PaperQuestion.id)
-    ).all()
+    remaining_pqs = _read_paper_questions(session, paper_id)
 
     for idx, item in enumerate(remaining_pqs, start=1):
         item.display_order = idx
         session.add(item)
 
-    paper.question_count = len(remaining_pqs)
-    paper.total_score = round(sum(q.score for q in remaining_pqs), 1)
-    paper.updated_at = utc_now()
-    session.add(paper)
+    _update_paper_totals(paper, remaining_pqs)
 
     add_audit_event(
         session,
@@ -428,50 +455,65 @@ def replace_paper_question(
     if pq is None or pq.paper_id != paper_id:
         raise HTTPException(status_code=404, detail="试卷题目不存在")
 
-    # 当前试卷中已存在的 question_id 集合（排除自身）
-    existing_q_ids = set(
-        session.exec(
-            select(PaperQuestion.question_id).where(
-                PaperQuestion.paper_id == paper_id,
-                PaperQuestion.id != paper_question_id,
-            )
-        ).all()
+    current_questions = _read_paper_questions(session, paper_id)
+    unavailable_ids = {row.question_id for row in current_questions}
+
+    constraint = paper.constraint_json or {}
+    generated = bool(constraint.get("type_distribution"))
+    details = pq.details_snapshot or {}
+    original_q = session.get(Question, pq.question_id)
+    target_type = QuestionType(details.get("question_type") or original_q.question_type)
+    required = set(constraint.get("required_kps", ())) if generated else set()
+    forbidden = set(constraint.get("forbidden_kps", ())) if generated else set()
+    if required:
+        others = [row for row in current_questions if row.id != pq.id]
+        legacy_ids = [row.question_id for row in others if row.details_snapshot is None]
+        for row in others:
+            if row.details_snapshot is not None:
+                required.difference_update(row.details_snapshot["knowledge_point_ids"])
+        if legacy_ids and required:
+            required.difference_update(session.exec(
+                select(QuestionKnowledge.knowledge_point_id).where(
+                    QuestionKnowledge.question_id.in_(legacy_ids),
+                    QuestionKnowledge.knowledge_point_id.in_(required),
+                )
+            ))
+
+    candidates_stmt = select(Question).where(
+        Question.is_active.is_(True),
+        Question.id.not_in(unavailable_ids),
     )
-
-    if payload.target_question_id:
-        target_q = session.get(Question, payload.target_question_id)
-        if target_q is None or not target_q.is_active:
-            raise HTTPException(status_code=422, detail="目标替换题目不存在或已停用")
-        if target_q.id in existing_q_ids:
-            raise HTTPException(status_code=422, detail="目标替换题目已在当前试卷中")
-    else:
-        # 智能替补：同题型、相近难度、不在卷内
-        original_q = session.get(Question, pq.question_id)
-        target_type = original_q.question_type if original_q else None
-        target_diff = original_q.difficulty if original_q else 3
-
-        candidates_stmt = select(Question).where(
-            Question.is_active == True,
-            ~Question.id.in_(existing_q_ids | {pq.question_id}),
+    if generated or payload.target_question_id is None:
+        candidates_stmt = candidates_stmt.where(Question.question_type == target_type)
+    if forbidden:
+        candidates_stmt = candidates_stmt.where(
+            Question.id.not_in(select(QuestionKnowledge.question_id).where(
+                QuestionKnowledge.knowledge_point_id.in_(forbidden)
+            ))
         )
-        if target_type:
-            candidates_stmt = candidates_stmt.where(Question.question_type == target_type)
+    if required:
+        required_candidates = (
+            select(QuestionKnowledge.question_id)
+            .where(QuestionKnowledge.knowledge_point_id.in_(required))
+            .group_by(QuestionKnowledge.question_id)
+            .having(func.count(func.distinct(QuestionKnowledge.knowledge_point_id)) == len(required))
+        )
+        candidates_stmt = candidates_stmt.where(Question.id.in_(required_candidates))
 
-        candidates = session.exec(candidates_stmt).all()
-        if not candidates:
-            raise HTTPException(status_code=422, detail="题库中无可用同类型替补题目")
-
-        # 优先挑难度一致或差值最小的
-        candidates.sort(key=lambda q: abs(q.difficulty - target_diff))
-        target_q = candidates[0]
+    if payload.target_question_id is not None:
+        candidates_stmt = candidates_stmt.where(Question.id == payload.target_question_id)
+    else:
+        candidates_stmt = candidates_stmt.order_by(
+            func.abs(Question.difficulty - original_q.difficulty), Question.id,
+        )
+    target_q = session.exec(candidates_stmt.limit(1)).first()
+    if target_q is None:
+        raise HTTPException(status_code=422, detail="无可用替补题目：题目必须有效、未在卷内且符合组卷约束")
 
     # 更新题目快照
-    pq.question_id = target_q.id
-    pq.stem_snapshot = target_q.stem
-    pq.answer_snapshot = target_q.answer
-    pq.analysis_snapshot = target_q.analysis
-    pq.options_snapshot = target_q.options
-    session.add(pq)
+    original_question_id = pq.question_id
+    clear_snapshot_media(session, pq.id)
+    capture_paper_snapshots(session, [(pq, target_q)])
 
     paper.updated_at = utc_now()
     session.add(paper)
@@ -484,7 +526,7 @@ def replace_paper_question(
         resource_id=paper_id,
         changes={
             "paper_question_id": paper_question_id,
-            "old_question_id": pq.question_id,
+            "old_question_id": original_question_id,
             "new_question_id": target_q.id,
         },
         request=request,
@@ -533,19 +575,13 @@ def add_paper_question(
         display_order=max_order + 1,
         score=payload.score,
         stem_snapshot=q.stem,
-        answer_snapshot=q.answer,
-        analysis_snapshot=q.analysis,
-        options_snapshot=q.options,
     )
     session.add(pq)
     session.flush()
+    capture_paper_snapshots(session, [(pq, q)])
 
     # 更新试卷统计
-    all_pqs = session.exec(select(PaperQuestion).where(PaperQuestion.paper_id == paper_id)).all()
-    paper.question_count = len(all_pqs)
-    paper.total_score = round(sum(item.score for item in all_pqs), 1)
-    paper.updated_at = utc_now()
-    session.add(paper)
+    _update_paper_totals(paper, _read_paper_questions(session, paper_id))
 
     add_audit_event(
         session,

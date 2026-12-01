@@ -3,11 +3,12 @@
 import io
 
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from sqlmodel import Session, select
 
 from app.models.homework import (
     HomeworkQuestionResult,
+    HomeworkResult,
     HomeworkStudent,
 )
 from app.models.paper import Paper, PaperQuestion, PaperStatus
@@ -207,6 +208,30 @@ def test_homework_roster_snapshot_and_history_isolation(client: TestClient, test
     assert invalid_s3_res.status_code == 403
     assert "不在作业目标名单中" in invalid_s3_res.json()["detail"]
 
+    historical = client.get(
+        f"/api/v1/analytics/classes/{class_id}/ranking?homework_id={hw_id}", headers=teacher_headers
+    ).json()
+    assert [row["student_id"] for row in historical] == [s1]
+
+    empty_class = client.post(
+        "/api/v1/classes/", headers=teacher_headers,
+        json={"name": "下发时空班", "grade": 7, "semester": "fall"},
+    ).json()["id"]
+    empty_homework = client.post(
+        "/api/v1/homework/", headers=teacher_headers,
+        json={"title": "空班旧作业", "paper_id": paper_id, "class_ids": [empty_class]},
+    ).json()["id"]
+    add_student = client.post(f"/api/v1/classes/{empty_class}/students/{s3}", headers=teacher_headers)
+    assert add_student.status_code == 200, add_student.text
+    assert client.post(
+        f"/api/v1/homework/{empty_homework}/results", headers=teacher_headers,
+        json={"student_id": s3, "total_score": 4},
+    ).status_code == 403
+    detail = client.get(f"/api/v1/homework/{empty_homework}", headers=teacher_headers)
+    assert detail.json()["target_students"] == []
+    template = client.get(f"/api/v1/homework/{empty_homework}/template", headers=teacher_headers)
+    assert load_workbook(io.BytesIO(template.content)).active.max_row == 1
+
 
 def test_single_question_score_recording_and_auto_aggregation(client: TestClient, test_engine) -> None:
     """验证按题录入、分值合法性校验、服务端自动汇总总分与自动重算学情。"""
@@ -251,6 +276,7 @@ def test_single_question_score_recording_and_auto_aggregation(client: TestClient
         headers=teacher_headers,
         json={
             "student_id": s1,
+            "teacher_comment": "注意符号",
             "question_results": [
                 {"paper_question_id": pq1_id, "score": 5.0, "is_correct": True},
                 {"paper_question_id": pq2_id, "score": 3.0, "is_correct": False},
@@ -279,6 +305,39 @@ def test_single_question_score_recording_and_auto_aggregation(client: TestClient
         assert st.total_homework_count == 1
         assert st.average_score == 8.0
 
+    results_url = f"/api/v1/homework/{hw_id}/results"
+    corrected = client.post(
+        results_url, headers=teacher_headers,
+        json={"student_id": s1, "question_results": [{"paper_question_id": pq1_id, "score": 4}]},
+    )
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["total_score"] == 4
+    assert corrected.json()["max_score"] == 10
+    recorded = client.get(f"/api/v1/homework/{hw_id}", headers=teacher_headers).json()["results"][0]
+    assert [(item["paper_question_id"], item["score"]) for item in recorded["question_results"]] == [(pq1_id, 4)]
+    with Session(test_engine) as session:
+        assert session.get(HomeworkResult, recorded["id"]).teacher_comment == "注意符号"
+    overview_url = f"/api/v1/analytics/students/{s1}/overview"
+    assert client.get(overview_url, headers=teacher_headers).json()["knowledge_points_practiced"] == 1
+
+    invalid = client.post(results_url, headers=teacher_headers, json={"student_id": s1, "question_results": []})
+    assert invalid.status_code == 422
+    invalid = client.post(
+        results_url, headers=teacher_headers, json={"student_id": s1, "total_score": 80, "max_score": 100},
+    )
+    assert invalid.status_code == 422
+    corrected = client.post(
+        results_url, headers=teacher_headers, json={"student_id": s1, "total_score": 7, "teacher_comment": None},
+    )
+    assert corrected.status_code == 200, corrected.text
+    assert corrected.json()["percentage"] == 70
+    recorded = client.get(f"/api/v1/homework/{hw_id}", headers=teacher_headers).json()["results"][0]
+    assert recorded["total_score"] == 7
+    assert recorded["question_results"] == []
+    with Session(test_engine) as session:
+        assert session.get(HomeworkResult, recorded["id"]).teacher_comment is None
+    assert client.get(overview_url, headers=teacher_headers).json()["knowledge_points_practiced"] == 0
+
 
 def test_excel_import_points_and_tick_cross_versions(client: TestClient, test_engine) -> None:
     """验证 Excel 得分版（数值）与对错版（√ / ×）批量导入、幂等更新与行列级错误报告。"""
@@ -301,10 +360,12 @@ def test_excel_import_points_and_tick_cross_versions(client: TestClient, test_en
     wb = Workbook()
     ws = wb.active
     ws.append(["学号", "姓名", "班级", "第1题(5分)", "第2题(5分)", "总分", "用时"])
-    ws.append(["2026001", "小明", "七年级一班", 5, 4, 9, 45])             # 小明：数值 5分 + 4分
+    ws.append(["2026001", "小明", "七年级一班", "1", 4, 5, 45])           # 文本格式的 1 仍只值一分
     ws.append(["2026002", "小红", "七年级一班", "√", "×", 5, 40])          # 小红：对错版 √ (5分) + × (0分)
     ws.append(["9999999", "不存在", "七年级一班", 5, 5, 10, 30])           # 错误行：学号不存在
     ws.append(["2026001", "名字不对", "七年级一班", 5, 5, 10, 30])         # 错误行：姓名不匹配
+    ws.append(["2026001", "小明", "七年级一班", "NaN", 2, None, 30])        # 无效行不覆盖此前合法成绩
+    ws.append(["2026002", "小红", "七年级一班", None, None, "NaN", 30])     # 总分模式同样拒绝无效数字
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -318,16 +379,19 @@ def test_excel_import_points_and_tick_cross_versions(client: TestClient, test_en
 
     assert summary["created"] == 2
     assert summary["updated"] == 0
-    assert len(summary["errors"]) == 2
-    err_codes = [e["code"] for e in summary["errors"]]
-    assert "student_not_found" in err_codes
-    assert "student_name_mismatch" in err_codes
+    assert {(e["row"], e["column"], e["code"]) for e in summary["errors"]} == {
+        (4, "学号", "student_not_found"),
+        (5, "姓名", "student_name_mismatch"),
+        (6, "第1题(5分)", "invalid_question_score"),
+        (7, "总分", "invalid_total_score"),
+    }
 
     # 3. 验证导入结果数据
     detail = client.get(f"/api/v1/homework/{hw_id}", headers=teacher_headers).json()
     r1 = next(r for r in detail["results"] if r["student_id"] == s1)
     r2 = next(r for r in detail["results"] if r["student_id"] == s2)
-    assert r1["total_score"] == 9.0
+    assert r1["total_score"] == 5.0
+    assert r1["time_spent_minutes"] == 45
     assert r2["total_score"] == 5.0
     assert r2["percentage"] == 50.0
 
@@ -338,6 +402,35 @@ def test_excel_import_points_and_tick_cross_versions(client: TestClient, test_en
     repeat_summary = res_repeat.json()
     assert repeat_summary["created"] == 0
     assert repeat_summary["updated"] == 2
+
+    template = client.get(f"/api/v1/homework/{hw_id}/template", headers=teacher_headers)
+    filled = load_workbook(io.BytesIO(template.content))
+    ws = filled.active
+    ws["D2"] = 3
+    ws["G2"] = 50
+    with io.BytesIO() as filled_buf:
+        filled.save(filled_buf)
+        res = client.post(
+            f"/api/v1/homework/{hw_id}/import-results", headers=teacher_headers,
+            files={"file": ("filled.xlsx", filled_buf.getvalue())},
+        )
+    assert res.status_code == 200, res.text
+    assert res.json() == {"created": 0, "updated": 1, "errors": []}
+    detail = client.get(f"/api/v1/homework/{hw_id}", headers=teacher_headers).json()
+    results = {result["student_id"]: result for result in detail["results"]}
+    assert results[s1]["total_score"] == 3
+    assert [item["score"] for item in results[s1]["question_results"]] == [3]
+    assert results[s1]["time_spent_minutes"] == 50
+    assert results[s2]["total_score"] == 5
+
+    ws["E1"] = ws["D1"].value
+    with io.BytesIO() as duplicate_buf:
+        filled.save(duplicate_buf)
+        res = client.post(
+            f"/api/v1/homework/{hw_id}/import-results", headers=teacher_headers,
+            files={"file": ("duplicate.xlsx", duplicate_buf.getvalue())},
+        )
+    assert res.status_code == 400, res.text
 
 
 def test_student_learning_analytics_trend_weak_point_lifecycle(client: TestClient, test_engine) -> None:
@@ -362,6 +455,7 @@ def test_student_learning_analytics_trend_weak_point_lifecycle(client: TestClien
         pq1_id, pq2_id, pq3_id = pqs[0].id, pqs[1].id, pqs[2].id
 
     # 1. 前 3 次作业：KP1 每次做错 (0分)，KP2 做对 (10分)，KP3 做对 (10分)
+    homework_ids = []
     for hw_idx in range(1, 4):
         hw_res = client.post(
             "/api/v1/homework/",
@@ -369,6 +463,7 @@ def test_student_learning_analytics_trend_weak_point_lifecycle(client: TestClien
             json={"title": f"第{hw_idx}次练习", "paper_id": paper_id, "class_ids": [class_id]},
         )
         hw_id = hw_res.json()["id"]
+        homework_ids.append(hw_id)
 
         client.post(
             f"/api/v1/homework/{hw_id}/results",
@@ -428,6 +523,25 @@ def test_student_learning_analytics_trend_weak_point_lifecycle(client: TestClien
     assert resolved_wp["trend"] == "up"  # 最近表现明显高于历史基线
     assert resolved_wp["recent_5_accuracy"] == 0.4  # 5 次中对 2 次
 
+    # 重录旧成绩不能把那次错误作答移动到最新、错误地重新标记薄弱点。
+    oldest = client.post(
+        f"/api/v1/homework/{homework_ids[0]}/results", headers=teacher_headers,
+        json={"student_id": s1, "question_results": [{"paper_question_id": pq1_id, "score": 0}]},
+    )
+    assert oldest.status_code == 200, oldest.text
+    wp_list = client.get(f"/api/v1/analytics/students/{s1}/weak-points", headers=teacher_headers).json()
+    assert wp_list[0]["is_resolved"] is True
+    assert wp_list[0]["resolved_at"] == resolved_wp["resolved_at"]
+
+    # 三份旧成绩改为只录总分后，已经没有足够作答支持之前的薄弱点。
+    for hw_id in homework_ids:
+        updated = client.post(
+            f"/api/v1/homework/{hw_id}/results", headers=teacher_headers,
+            json={"student_id": s1, "total_score": 20},
+        )
+        assert updated.status_code == 200, updated.text
+    assert client.get(f"/api/v1/analytics/students/{s1}/weak-points", headers=teacher_headers).json() == []
+
 
 def test_targeted_practice_deduplication_and_hit_rate(client: TestClient, test_engine) -> None:
     """验证针对性出题：排除已做过的题目，命中薄弱知识点比例 >= 80%。"""
@@ -438,9 +552,8 @@ def test_targeted_practice_deduplication_and_hit_rate(client: TestClient, test_e
     # 创建薄弱知识点 KP20
     kp_id, q_done = _create_kp_and_question(client, teacher_headers, "几何初步", "KP20", "线段的定义")
 
-    # 在该知识点下再录入 5 道新题目
-    new_qids = []
-    for i in range(1, 6):
+    # 只有 4 道薄弱点新题；即使有两道普通题也最多补一题。
+    for i in range(1, 5):
         res = client.post(
             "/api/v1/questions/",
             headers=teacher_headers,
@@ -457,7 +570,12 @@ def test_targeted_practice_deduplication_and_hit_rate(client: TestClient, test_e
             headers=teacher_headers,
             json={"items": [{"kp_id": kp_id, "is_primary": True, "weight": 1.0}]},
         )
-        new_qids.append(new_qid)
+    for i in range(2):
+        candidate = client.post(
+            "/api/v1/questions/", headers=teacher_headers,
+            json={"stem": f"非薄弱点基础题 {i}", "question_type": "solution", "difficulty": 2},
+        )
+        assert candidate.status_code == 201, candidate.text
 
     # 模拟让学生在 q_done 上连续做错 3 次，形成活跃薄弱点
     paper_id = _create_paper_with_questions(test_engine, admin_headers, "几何前测", [q_done], [10.0])
@@ -480,7 +598,7 @@ def test_targeted_practice_deduplication_and_hit_rate(client: TestClient, test_e
     practice_res = client.post(
         f"/api/v1/analytics/students/{s1}/targeted-practice",
         headers=teacher_headers,
-        json={"count": 5, "difficulty_min": 1, "difficulty_max": 3},
+        json={"count": 6, "difficulty_min": 1, "difficulty_max": 3},
     )
     assert practice_res.status_code == 200, practice_res.text
     practice = practice_res.json()
@@ -541,7 +659,7 @@ def test_class_ranking_and_overview(client: TestClient, test_engine) -> None:
     s1, s2 = student_ids
 
     _, q = _create_kp_and_question(client, teacher_headers, "整式", "KP40", "单项式的次数")
-    paper_id = _create_paper_with_questions(test_engine, admin_headers, "班级统考", [q], [100.0])
+    paper_id = _create_paper_with_questions(test_engine, admin_headers, "班级统考", [q], [20.0])
 
     hw_res = client.post(
         "/api/v1/homework/",
@@ -550,30 +668,47 @@ def test_class_ranking_and_overview(client: TestClient, test_engine) -> None:
     )
     hw_id = hw_res.json()["id"]
 
-    # s1 考 90 分，s2 考 60 分
-    client.post(f"/api/v1/homework/{hw_id}/results", headers=teacher_headers, json={"student_id": s1, "total_score": 90.0, "max_score": 100.0})
-    client.post(f"/api/v1/homework/{hw_id}/results", headers=teacher_headers, json={"student_id": s2, "total_score": 60.0, "max_score": 100.0})
+    # 同一试卷的班级成绩分别是 90% 和 60%。
+    for sid, score in ((s1, 18), (s2, 12)):
+        result = client.post(
+            f"/api/v1/homework/{hw_id}/results", headers=teacher_headers,
+            json={"student_id": sid, "total_score": score},
+        )
+        assert result.status_code == 200, result.text
+    individual = client.post(
+        "/api/v1/homework/", headers=teacher_headers,
+        json={"title": "小红的个别练习", "paper_id": paper_id, "student_ids": [s2]},
+    ).json()["id"]
+    result = client.post(
+        f"/api/v1/homework/{individual}/results", headers=teacher_headers,
+        json={"student_id": s2, "total_score": 20},
+    )
+    assert result.status_code == 200, result.text
+    assert client.get(
+        f"/api/v1/analytics/classes/{class_id}/ranking?homework_id={individual}", headers=teacher_headers,
+    ).json() == []
 
     # 1. 验证按指定作业排行
     rankings = client.get(f"/api/v1/analytics/classes/{class_id}/ranking?homework_id={hw_id}", headers=teacher_headers).json()
     assert len(rankings) == 2
     assert rankings[0]["student_id"] == s1
     assert rankings[0]["rank"] == 1
-    assert rankings[0]["total_score"] == 90.0
+    assert rankings[0]["total_score"] == 18
     assert rankings[1]["student_id"] == s2
     assert rankings[1]["rank"] == 2
-    assert rankings[1]["total_score"] == 60.0
+    assert rankings[1]["total_score"] == 12
 
     # 2. 验证班级综合排行（一人一行）
     overall_rankings = client.get(f"/api/v1/analytics/classes/{class_id}/ranking", headers=teacher_headers).json()
     assert len(overall_rankings) == 2
     assert overall_rankings[0]["student_id"] == s1
     assert overall_rankings[1]["student_id"] == s2
+    assert [row["percentage"] for row in overall_rankings] == [90, 60]
 
     # 3. 验证班级整体概览
     overview = client.get(f"/api/v1/analytics/classes/{class_id}/overview", headers=teacher_headers).json()
     assert overview["student_count"] == 2
-    assert overview["total_homework"] == 2
+    assert overview["total_homework"] == 1
     assert overview["avg_score"] == 75.0
     assert overview["max_score"] == 90.0
     assert overview["min_score"] == 60.0

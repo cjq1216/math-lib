@@ -146,7 +146,7 @@ def list_classes(
             )
             .distinct()
         )
-    classes = session.exec(statement.offset(skip).limit(limit)).all()
+    classes = session.exec(statement.order_by(Class.id).offset(skip).limit(limit)).all()
     return [_class_to_dict(item) for item in classes]
 
 
@@ -295,6 +295,8 @@ def add_student_to_class(
         and not can_access_student(session, current_user, student_id)
     ):
         raise HTTPException(status_code=403, detail="无权将该学生加入班级")
+    if not student.is_active:
+        raise HTTPException(status_code=422, detail="学生已停用，请先启用再加入班级")
 
     relation = session.exec(
         select(ClassStudent).where(
@@ -304,9 +306,11 @@ def add_student_to_class(
     ).first()
     if relation is None:
         relation = ClassStudent(class_id=class_.id, student_id=student_id)
-    else:
+    elif relation.left_at is not None:
         relation.left_at = None
         relation.joined_at = utc_now()
+    else:
+        return OkResponse()
     session.add(relation)
     add_audit_event(
         session,

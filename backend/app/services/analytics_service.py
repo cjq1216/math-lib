@@ -1,17 +1,60 @@
-"""学情分析服务：基于每题明细与知识点快照的掌握度聚合、趋势计算、薄弱点自动标记/解除与针对性出题。"""
+"""学情分析服务：基于每题明细的掌握度、趋势、薄弱点和针对性出题。"""
 
 import random
 from collections import defaultdict
+from datetime import datetime
+from math import isfinite
+from typing import NamedTuple
 
+from sqlalchemy import and_, func, or_
 from sqlmodel import Session, select
 
 from app.core.datetime_utils import utc_now
 from app.models.analytics import StudentKPStats, WeakPoint
 from app.models.class_ import ClassStudent
-from app.models.homework import HomeworkQuestionResult, HomeworkResult
+from app.models.homework import (
+    Homework,
+    HomeworkClass,
+    HomeworkQuestionResult,
+    HomeworkResult,
+    HomeworkStudent,
+)
 from app.models.knowledge_point import KnowledgePoint
+from app.models.paper import PaperQuestion
 from app.models.question import Question, QuestionKnowledge
 from app.models.student import Student
+
+
+class _Attempt(NamedTuple):
+    question_id: int
+    is_correct: bool
+    score_ratio: float
+
+
+def _legacy_attempts(
+    details: list[dict], questions: dict[int, PaperQuestion]
+) -> list[_Attempt]:
+    """旧成绩没有正规明细时，仅从该成绩所属试卷匹配题目，不使用 JSON 知识点。"""
+    attempts = []
+    seen = set()
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        qid = item.get("question_id")
+        if not isinstance(qid, int) or qid in seen:
+            continue
+        question = questions.get(qid)
+        correct = item.get("is_correct")
+        if question is None or not isinstance(correct, bool):
+            continue
+        try:
+            score = float(item.get("score", 0))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if isfinite(score) and 0 <= score <= question.score:
+            attempts.append(_Attempt(qid, correct, score / question.score if question.score else 0.0))
+            seen.add(qid)
+    return attempts
 
 
 def recompute_student_stats(session: Session, student_id: int) -> None:
@@ -22,228 +65,127 @@ def recompute_student_stats(session: Session, student_id: int) -> None:
     3. 自动识别薄弱点，并在正确率提升后自动解除（is_resolved = True）；
     4. 刷新 student 表的作业总次数与平均分。
     """
-    # 1. 查找学生所有的作业结果（按记录时间正序排序）
     homework_results = session.exec(
-        select(HomeworkResult)
+        select(HomeworkResult, Homework.paper_id)
+        .join(Homework, Homework.id == HomeworkResult.homework_id)
         .where(HomeworkResult.student_id == student_id)
-        .order_by(HomeworkResult.recorded_at.asc())
+        .order_by(HomeworkResult.recorded_at, HomeworkResult.id)
     ).all()
-
-    hr_ids = [hr.id for hr in homework_results if hr.id is not None]
-    hr_date_map = {hr.id: hr.recorded_at for hr in homework_results}
-
-    # 2. 收集每道题的作答结果与对应的知识点
-    # kp_id -> 升序作答历史：[{"is_correct": bool, "score": float, "recorded_at": datetime}, ...]
-    kp_attempts: dict[int, list[dict]] = defaultdict(list)
-
-    if hr_ids:
-        # 查询正规明细表
-        q_results = session.exec(
+    by_result: dict[int, list[_Attempt]] = defaultdict(list)
+    if homework_results:
+        for qr in session.exec(
             select(HomeworkQuestionResult)
-            .where(HomeworkQuestionResult.homework_result_id.in_(hr_ids))
-            .order_by(HomeworkQuestionResult.recorded_at.asc())
-        ).all()
+            .join(PaperQuestion, PaperQuestion.id == HomeworkQuestionResult.paper_question_id)
+            .where(HomeworkQuestionResult.homework_result_id.in_([hr.id for hr, _ in homework_results]))
+            .order_by(PaperQuestion.display_order, PaperQuestion.id)
+        ):
+            by_result[qr.homework_result_id].append(
+                _Attempt(qr.question_id, qr.is_correct, qr.score / qr.max_score if qr.max_score else 0.0)
+            )
 
-        if q_results:
-            q_ids = list({qr.question_id for qr in q_results})
-            qk_rows = session.exec(
-                select(QuestionKnowledge).where(QuestionKnowledge.question_id.in_(q_ids))
-            ).all()
-            q_to_kps: dict[int, list[int]] = defaultdict(list)
-            for qk in qk_rows:
-                q_to_kps[qk.question_id].append(qk.knowledge_point_id)
+    legacy_papers = {pid for hr, pid in homework_results if hr.result_detail and hr.id not in by_result}
+    if legacy_papers:
+        questions_by_paper: dict[int, dict[int, PaperQuestion]] = defaultdict(dict)
+        for pq in session.exec(
+            select(PaperQuestion).where(PaperQuestion.paper_id.in_(legacy_papers))
+        ):
+            questions_by_paper[pq.paper_id][pq.question_id] = pq
+        for hr, pid in homework_results:
+            if hr.result_detail and hr.id not in by_result:
+                by_result[hr.id] = _legacy_attempts(hr.result_detail, questions_by_paper[pid])
 
-            for qr in q_results:
-                kps = q_to_kps.get(qr.question_id, [])
-                rec_at = qr.recorded_at or hr_date_map.get(qr.homework_result_id, utc_now())
-                # 若题目绑定多个知识点，分摊分值
-                weight = 1.0 / len(kps) if kps else 1.0
-                for kp_id in kps:
-                    kp_attempts[kp_id].append(
-                        {
-                            "is_correct": qr.is_correct,
-                            "score": qr.score * weight,
-                            "recorded_at": rec_at,
-                        }
-                    )
+    qids = {attempt.question_id for attempts in by_result.values() for attempt in attempts}
+    q_to_kps: dict[int, list[QuestionKnowledge]] = defaultdict(list)
+    weights: dict[int, float] = defaultdict(float)
+    if qids:
+        for qk in session.exec(select(QuestionKnowledge).where(QuestionKnowledge.question_id.in_(qids))):
+            q_to_kps[qk.question_id].append(qk)
+            weights[qk.question_id] += qk.weight
 
-    # 回退兼容：若某些作业只有 result_detail JSON
-    for hr in homework_results:
-        # 如果已经通过 HomeworkQuestionResult 处理了该作业，则跳过
-        if hr.result_detail and not session.exec(
-            select(HomeworkQuestionResult.id).where(HomeworkQuestionResult.homework_result_id == hr.id)
-        ).first():
-            for item in hr.result_detail:
-                score = float(item.get("score", 0))
-                is_correct = bool(item.get("is_correct", False))
-                q_id = item.get("question_id")
-                kp_ids = item.get("kp_ids") or []
-                if q_id and not kp_ids:
-                    qk_rows = session.exec(
-                        select(QuestionKnowledge.knowledge_point_id).where(QuestionKnowledge.question_id == q_id)
-                    ).all()
-                    kp_ids = list(qk_rows)
+    # 按作业首次录入时间聚合；重录已有成绩不改变其作答顺序。
+    kp_attempts: dict[int, list[tuple[bool, float, datetime]]] = defaultdict(list)
+    score_sum = 0.0
+    score_count = 0
+    for hr, _ in homework_results:
+        if hr.total_score is not None:
+            score_sum += hr.total_score
+            score_count += 1
+        for attempt in by_result.get(hr.id, ()):
+            total_weight = weights[attempt.question_id]
+            for qk in q_to_kps.get(attempt.question_id, ()):
+                weighted_score = attempt.score_ratio * qk.weight / total_weight if total_weight else 0.0
+                kp_attempts[qk.knowledge_point_id].append((attempt.is_correct, weighted_score, hr.recorded_at))
 
-                weight = 1.0 / len(kp_ids) if kp_ids else 1.0
-                for kp_id in kp_ids:
-                    kp_attempts[kp_id].append(
-                        {
-                            "is_correct": is_correct,
-                            "score": score * weight,
-                            "recorded_at": hr.recorded_at,
-                        }
-                    )
-
-    # 3. 计算每个知识点的累计指标、最近 5 次与趋势
+    previous_stats = {
+        row.knowledge_point_id: row
+        for row in session.exec(select(StudentKPStats).where(StudentKPStats.student_id == student_id))
+    }
+    previous_weak_points = {
+        row.knowledge_point_id: row
+        for row in session.exec(select(WeakPoint).where(WeakPoint.student_id == student_id))
+    }
+    now = utc_now()
     for kp_id, attempts in kp_attempts.items():
         total = len(attempts)
-        if total == 0:
-            continue
-        correct = sum(1 for a in attempts if a["is_correct"])
+        correct = sum(entry[0] for entry in attempts)
         accuracy = correct / total
-        weighted_score = sum(a["score"] for a in attempts)
-        last_practiced = max(a["recorded_at"] for a in attempts)
-
-        # 最近 5 次正确率与趋势计算
-        recent_5 = attempts[-5:]
-        recent_5_acc = sum(1 for a in recent_5 if a["is_correct"]) / len(recent_5)
-
-        # 趋势判定：对比后半段与前半段表现，或最近作答表现
-        if total < 3:
-            trend = "stable"
-        else:
-            half = max(1, total // 2)
-            earlier_acc = sum(1 for a in attempts[:half] if a["is_correct"]) / half
-            later_acc = sum(1 for a in attempts[half:] if a["is_correct"]) / (total - half)
-            diff = later_acc - earlier_acc
+        recent = attempts[-5:]
+        recent_accuracy = sum(entry[0] for entry in recent) / len(recent)
+        trend = "stable"
+        if total >= 3:
+            half = total // 2
+            early_correct = sum(entry[0] for entry in attempts[:half])
+            diff = (correct - early_correct) / (total - half) - early_correct / half
             if diff >= 0.1:
                 trend = "up"
             elif diff <= -0.1:
                 trend = "down"
-            else:
-                trend = "stable"
 
-        # upsert 到 StudentKPStats
-        stats = session.exec(
-            select(StudentKPStats)
-            .where(StudentKPStats.student_id == student_id)
-            .where(StudentKPStats.knowledge_point_id == kp_id)
-        ).first()
-
+        stats = previous_stats.pop(kp_id, None)
         if stats is None:
-            stats = StudentKPStats(
-                student_id=student_id,
-                knowledge_point_id=kp_id,
-            )
-
+            stats = StudentKPStats(student_id=student_id, knowledge_point_id=kp_id)
         stats.total_attempts = total
         stats.correct_count = correct
         stats.accuracy = accuracy
-        stats.weighted_score = weighted_score
-        stats.recent_5_accuracy = recent_5_acc
+        stats.weighted_score = sum(entry[1] for entry in attempts)
+        stats.recent_5_accuracy = recent_accuracy
         stats.trend = trend
-        stats.last_practiced_at = last_practiced
-        stats.last_updated_at = utc_now()
+        stats.last_practiced_at = attempts[-1][2]
+        stats.last_updated_at = now
         session.add(stats)
 
-    # 4. 自动标记薄弱点与自动解除（闭环）
-    _update_weak_points_lifecycle(session, student_id, kp_attempts)
-
-    # 5. 更新学生汇总字段
-    _update_student_aggregate(session, student_id)
-    session.flush()
-
-
-def _update_weak_points_lifecycle(
-    session: Session,
-    student_id: int,
-    kp_attempts: dict[int, list[dict]],
-) -> None:
-    """
-    薄弱点生命周期管理：
-    - 触发标记：attempts >= 3 且 accuracy < 0.6（accuracy < 0.4 为 high，否则 medium）
-    - 触发解除：attempts >= 3 且 accuracy >= 0.6，或最近作答连续合格（recent_5_acc >= 0.8）
-    """
-    for kp_id, attempts in kp_attempts.items():
-        total = len(attempts)
         if total < 3:
             continue
+        remedied = accuracy >= 0.6 or recent_accuracy >= 0.8 or (attempts[-1][0] and attempts[-2][0])
+        weak = previous_weak_points.pop(kp_id, None)
+        if weak is None:
+            if remedied:
+                continue
+            weak = WeakPoint(student_id=student_id, knowledge_point_id=kp_id)
 
-        correct = sum(1 for a in attempts if a["is_correct"])
-        accuracy = correct / total
-        recent_5 = attempts[-5:]
-        recent_5_acc = sum(1 for a in recent_5 if a["is_correct"]) / len(recent_5)
+        weak.accuracy = accuracy
+        weak.attempts = total
+        weak.updated_at = now
+        if remedied:
+            if not weak.is_resolved:
+                weak.is_resolved = True
+                weak.resolved_at = now
+        else:
+            weak.severity = "high" if accuracy < 0.4 else "medium"
+            weak.recommended_practice_count = min(10, max(3, int((1 - accuracy) * 10)))
+            weak.is_resolved = False
+            weak.resolved_at = None
+        session.add(weak)
 
-        existing_wp = session.exec(
-            select(WeakPoint)
-            .where(WeakPoint.student_id == student_id)
-            .where(WeakPoint.knowledge_point_id == kp_id)
-        ).first()
+    for obsolete in previous_stats.values():
+        session.delete(obsolete)
+    for obsolete in previous_weak_points.values():
+        session.delete(obsolete)
 
-        # 计算最近连续正确次数
-        consecutive_correct = 0
-        for a in reversed(attempts):
-            if a["is_correct"]:
-                consecutive_correct += 1
-            else:
-                break
-
-        # 解除标准：累计正确率 >= 60%，或后续连续做对 >= 2 次，或最近5次正确率 >= 80%
-        is_remedied = accuracy >= 0.6 or consecutive_correct >= 2 or recent_5_acc >= 0.8
-
-        if is_remedied:
-            if existing_wp and not existing_wp.is_resolved:
-                existing_wp.is_resolved = True
-                existing_wp.resolved_at = utc_now()
-                existing_wp.accuracy = accuracy
-                existing_wp.attempts = total
-                existing_wp.updated_at = utc_now()
-                session.add(existing_wp)
-        elif accuracy < 0.6:
-            # 触发或保持薄弱点标记
-            severity = "high" if accuracy < 0.4 else "medium"
-            rec_count = min(10, max(3, int((1 - accuracy) * 10)))
-
-            if existing_wp:
-                existing_wp.accuracy = accuracy
-                existing_wp.attempts = total
-                existing_wp.severity = severity
-                existing_wp.recommended_practice_count = rec_count
-                existing_wp.is_resolved = False
-                existing_wp.resolved_at = None
-                existing_wp.updated_at = utc_now()
-                session.add(existing_wp)
-            else:
-                wp = WeakPoint(
-                    student_id=student_id,
-                    knowledge_point_id=kp_id,
-                    accuracy=accuracy,
-                    attempts=total,
-                    severity=severity,
-                    recommended_practice_count=rec_count,
-                    is_resolved=False,
-                )
-                session.add(wp)
-
-
-def _update_student_aggregate(session: Session, student_id: int) -> None:
-    """更新学生表的累计作业数与平均分。"""
     student = session.get(Student, student_id)
-    if not student:
-        return
-
-    results = session.exec(
-        select(HomeworkResult).where(HomeworkResult.student_id == student_id)
-    ).all()
-
-    if results:
-        student.total_homework_count = len(results)
-        scores = [r.total_score for r in results if r.total_score is not None]
-        student.average_score = round(sum(scores) / len(scores), 1) if scores else None
-    else:
-        student.total_homework_count = 0
-        student.average_score = None
-    session.add(student)
+    student.total_homework_count = len(homework_results)
+    student.average_score = round(score_sum / score_count, 1) if score_count else None
+    session.flush()
 
 
 def get_student_overview(session: Session, student_id: int) -> dict:
@@ -383,28 +325,20 @@ def generate_targeted_practice(
     random.shuffle(unique_weak_list)
     selected: list[Question] = unique_weak_list[:count]
 
-    # 2. 如果薄弱点题量不足，且需要补足题量，在保证薄弱点命中率 >= 80% 的前提下补充其他未做过的题目
-    if len(selected) < count:
-        target_weak_count = int(count * 0.8)
-        # 如果当前薄弱点题目已经达到或不足但只能全选，看是否补充其他题
-        needed = count - len(selected)
-        already_selected_ids = {q.id for q in selected}
-        all_excluded_ids = done_question_ids | already_selected_ids
-
-        supplemental_candidates = session.exec(
+    # 只有补充后仍符合 80% 命中率才加入非薄弱点题目。
+    supplemental_count = min(count - len(selected), len(selected) // 4)
+    if supplemental_count:
+        all_excluded_ids = done_question_ids | {q.id for q in selected}
+        supplemental_candidates = list(session.exec(
             select(Question)
             .where(Question.is_active.is_(True))
             .where(Question.difficulty >= difficulty_min)
             .where(Question.difficulty <= difficulty_max)
-            .where(~Question.id.in_(all_excluded_ids) if all_excluded_ids else True)
-            .limit(needed * 3)
-        ).all()
-
-        supp_list = list(supplemental_candidates)
-        random.shuffle(supp_list)
-        # 补充题目，但不破坏薄弱点命中率 >= 80% 的规则（除非薄弱点总题库实在不够）
-        max_supp = max(0, count - max(target_weak_count, len(selected)))
-        selected.extend(supp_list[:max_supp])
+            .where(~Question.id.in_(all_excluded_ids))
+            .limit(supplemental_count * 3)
+        ))
+        random.shuffle(supplemental_candidates)
+        selected.extend(supplemental_candidates[:supplemental_count])
 
     return {
         "questions": [
@@ -421,16 +355,68 @@ def generate_targeted_practice(
     }
 
 
+def _class_results(class_id: int):
+    # 一个学生可同时在多个班；名单只保存一个班级，次要班级从下发时的成员关系补齐。
+    member_at_assignment = (
+        select(ClassStudent.id)
+        .where(
+            ClassStudent.class_id == class_id,
+            ClassStudent.student_id == HomeworkResult.student_id,
+            ClassStudent.joined_at <= func.coalesce(Homework.assigned_at, Homework.created_at),
+            or_(
+                ClassStudent.left_at.is_(None),
+                ClassStudent.left_at > func.coalesce(Homework.assigned_at, Homework.created_at),
+            ),
+        ).exists()
+    )
+    return (
+        select(HomeworkResult)
+        .join(Homework, Homework.id == HomeworkResult.homework_id)
+        .join(HomeworkClass, HomeworkClass.homework_id == Homework.id)
+        .join(HomeworkStudent, and_(
+            HomeworkStudent.homework_id == Homework.id,
+            HomeworkStudent.student_id == HomeworkResult.student_id,
+        ))
+        .where(
+            HomeworkClass.class_id == class_id,
+            or_(
+                HomeworkStudent.class_id == class_id,
+                and_(HomeworkStudent.class_id.is_not(None), member_at_assignment),
+            ),
+        )
+    )
+
+
 def get_class_ranking(
     session: Session,
     class_id: int,
     homework_id: int | None = None,
 ) -> list[dict]:
-    """
-    班级学生成绩排行：
-    - 若指定 homework_id：按单次作业得分降序排序；
-    - 若未指定 homework_id：按学生综合平均得分降序排序，一人一行。
-    """
+    """单次作业按下发时的班级名单排名，综合排行按在读学生的班级作业平均百分比排名。"""
+    if homework_id is not None:
+        results = session.exec(
+            _class_results(class_id)
+            .where(HomeworkResult.homework_id == homework_id, HomeworkResult.percentage.is_not(None))
+            .order_by(HomeworkResult.percentage.desc(), HomeworkResult.student_id)
+        ).all()
+        if not results:
+            return []
+        students = {
+            s.id: s for s in session.exec(select(Student).where(Student.id.in_([r.student_id for r in results])))
+        }
+        return [
+            {
+                "rank": idx + 1,
+                "student_id": result.student_id,
+                "name": students[result.student_id].name,
+                "student_no": students[result.student_id].student_no,
+                "total_score": result.total_score,
+                "max_score": result.max_score,
+                "percentage": result.percentage,
+            }
+            for idx, result in enumerate(results)
+        ]
+
     # 获取班级在读学生名单
     active_students = session.exec(
         select(Student)
@@ -440,108 +426,58 @@ def get_class_ranking(
             ClassStudent.left_at.is_(None),
         )
     ).all()
+    active_students = {s.id: s for s in active_students}
 
     if not active_students:
         return []
 
-    st_map = {s.id: s for s in active_students}
-    student_ids = list(st_map.keys())
+    student_scores: dict[int, list[float]] = defaultdict(list)
+    for result in session.exec(
+        _class_results(class_id)
+        .where(HomeworkResult.student_id.in_(active_students), HomeworkResult.percentage.is_not(None))
+    ):
+        student_scores[result.student_id].append(result.percentage)
 
-    if homework_id:
-        # 指定单次作业排行
-        results = session.exec(
-            select(HomeworkResult)
-            .where(
-                HomeworkResult.homework_id == homework_id,
-                HomeworkResult.student_id.in_(student_ids),
-            )
-            .order_by(HomeworkResult.total_score.desc())
-        ).all()
-
-        ranked = []
-        for idx, r in enumerate(results):
-            s = st_map.get(r.student_id)
-            if s:
-                ranked.append(
-                    {
-                        "rank": idx + 1,
-                        "student_id": s.id,
-                        "name": s.name,
-                        "student_no": s.student_no,
-                        "total_score": r.total_score,
-                        "max_score": r.max_score,
-                        "percentage": r.percentage,
-                    }
-                )
-        return ranked
-    else:
-        # 班级综合平均分排行
-        # 聚合每个学生的全部作业成绩
-        all_results = session.exec(
-            select(HomeworkResult).where(HomeworkResult.student_id.in_(student_ids))
-        ).all()
-
-        student_scores: dict[int, list[float]] = defaultdict(list)
-        for r in all_results:
-            if r.percentage is not None:
-                student_scores[r.student_id].append(r.percentage)
-
-        student_avg = []
-        for s in active_students:
-            scores = student_scores.get(s.id, [])
-            avg_pct = (sum(scores) / len(scores)) if scores else None
-            student_avg.append((s, avg_pct))
-
-        # 按平均百分比降序排序（未有成绩的排最后）
-        student_avg.sort(key=lambda x: (x[1] is not None, x[1] or 0), reverse=True)
-
-        return [
-            {
-                "rank": idx + 1,
-                "student_id": s.id,
-                "name": s.name,
-                "student_no": s.student_no,
-                "total_score": round(avg_pct, 1) if avg_pct is not None else None,
-                "max_score": 100.0,
-                "percentage": round(avg_pct, 1) if avg_pct is not None else None,
-            }
-            for idx, (s, avg_pct) in enumerate(student_avg)
-        ]
+    student_avg = []
+    for student in active_students.values():
+        scores = student_scores.get(student.id)
+        student_avg.append((student, sum(scores) / len(scores) if scores else None))
+    student_avg.sort(key=lambda row: (row[1] is None, -(row[1] or 0), row[0].student_no))
+    return [
+        {
+            "rank": idx + 1,
+            "student_id": student.id,
+            "name": student.name,
+            "student_no": student.student_no,
+            "total_score": round(avg_pct, 1) if avg_pct is not None else None,
+            "max_score": 100.0,
+            "percentage": round(avg_pct, 1) if avg_pct is not None else None,
+        }
+        for idx, (student, avg_pct) in enumerate(student_avg)
+    ]
 
 
 def get_class_overview(session: Session, class_id: int) -> dict:
-    """班级整体学情统计：学生人数、作业总数、平均分、最高分、最低分。"""
-    active_students = session.exec(
-        select(Student.id)
-        .join(ClassStudent, ClassStudent.student_id == Student.id)
-        .where(
+    """班级作业及其历史成绩；学生人数仍展示当前在读人数。"""
+    student_count = session.exec(
+        select(func.count(ClassStudent.student_id.distinct())).where(
             ClassStudent.class_id == class_id,
             ClassStudent.left_at.is_(None),
         )
-    ).all()
-
-    student_count = len(active_students)
-    if student_count == 0:
-        return {
-            "class_id": class_id,
-            "student_count": 0,
-            "total_homework": 0,
-            "avg_score": None,
-            "max_score": None,
-            "min_score": None,
-        }
-
-    results = session.exec(
-        select(HomeworkResult).where(HomeworkResult.student_id.in_(active_students))
-    ).all()
-
-    percentages = [r.percentage for r in results if r.percentage is not None]
+    ).one()
+    homework_count = session.exec(
+        select(func.count(HomeworkClass.id)).where(HomeworkClass.class_id == class_id)
+    ).one()
+    scores = _class_results(class_id).with_only_columns(HomeworkResult.percentage).subquery()
+    average, highest, lowest = session.exec(select(
+        func.avg(scores.c.percentage), func.max(scores.c.percentage), func.min(scores.c.percentage)
+    )).one()
 
     return {
         "class_id": class_id,
         "student_count": student_count,
-        "total_homework": len(results),
-        "avg_score": round(sum(percentages) / len(percentages), 1) if percentages else None,
-        "max_score": round(max(percentages), 1) if percentages else None,
-        "min_score": round(min(percentages), 1) if percentages else None,
+        "total_homework": homework_count,
+        "avg_score": round(average, 1) if average is not None else None,
+        "max_score": round(highest, 1) if highest is not None else None,
+        "min_score": round(lowest, 1) if lowest is not None else None,
     }

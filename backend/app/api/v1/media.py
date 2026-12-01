@@ -7,7 +7,7 @@
 4. 上传时初始引用计数为 0（仅当真正关联题目时增加）；
 5. 异常回滚与孤儿文件自动清理；
 6. 媒体相对/绝对 URL 动态生成；
-7. 引用保护式删除（仅当真实无题目引用时允许物理删除）。
+7. 引用保护式删除（题库或试卷仍引用时不能删除）。
 """
 
 import hashlib
@@ -25,6 +25,7 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.core.dependencies import get_current_user
 from app.models.media import MediaResource, MediaUsageType, QuestionMedia
+from app.models.paper import PaperQuestionMedia
 from app.models.user import User
 from app.schemas.common import OkResponse
 from app.schemas.media import MediaRead, MediaUploadResponse
@@ -269,7 +270,7 @@ def delete_media(
     session: Annotated[Session, Depends(get_session)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> OkResponse:
-    """仅允许删除真实引用计数为 0 的媒体。"""
+    """仅允许删除题库和试卷都不再使用的媒体。"""
     media = session.get(MediaResource, media_id)
     if media is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="媒体不存在")
@@ -285,8 +286,13 @@ def delete_media(
             detail=f"该媒体仍被题目引用（引用数: {max(actual_refs, media.reference_count)}），不能删除",
         )
 
-    # 删除物理文件
-    (Path(settings.media_root) / media.storage_path).unlink(missing_ok=True)
+    paper_ref = session.exec(
+        select(PaperQuestionMedia.id).where(PaperQuestionMedia.media_id == media_id).limit(1)
+    ).first()
+    if paper_ref is not None:
+        raise HTTPException(status_code=400, detail="该媒体仍被试卷快照引用，不能删除")
+
+    media_path = Path(settings.media_root) / media.storage_path
     session.delete(media)
 
     add_audit_event(
@@ -298,4 +304,5 @@ def delete_media(
         request=request,
     )
     session.commit()
+    media_path.unlink(missing_ok=True)
     return OkResponse()

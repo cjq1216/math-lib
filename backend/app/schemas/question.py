@@ -1,22 +1,31 @@
 """题目 API schema。"""
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import AfterValidator, Field, field_validator
 
 from app.models.media import MediaUsageType
 from app.models.question import QuestionType
 from app.schemas.common import StrictSchema
 
 
+def _require_stem(value: str) -> str:
+    if not value.strip():
+        raise ValueError("题干不能为空")
+    return value
+
+
+QuestionStem = Annotated[str, AfterValidator(_require_stem)]
+
+
 class SubQuestionInput(StrictSchema):
     label: str | None = Field(default=None, max_length=16)
     stem: str | None = None
-    score: float = Field(default=0.0, ge=0)
+    score: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     answer: str | None = None
     analysis: str | None = None
-    display_order: int = Field(default=0, ge=0)
+    display_order: int | None = Field(default=None, ge=0)
 
 
 class SubQuestionRead(StrictSchema):
@@ -59,7 +68,7 @@ class QuestionKnowledgeRead(StrictSchema):
 class QuestionMediaInput(StrictSchema):
     media_id: int = Field(gt=0)
     usage_type: MediaUsageType = MediaUsageType.STEM
-    display_order: int = Field(default=0, ge=0)
+    display_order: int | None = Field(default=None, ge=0)
     alt_text: str | None = Field(default=None, max_length=255)
     caption: str | None = Field(default=None, max_length=64)
 
@@ -76,18 +85,18 @@ class QuestionMediaRead(StrictSchema):
 
 
 class QuestionCreate(StrictSchema):
-    stem: str = Field(min_length=1)
+    stem: QuestionStem
     options: list[str] | None = None
     question_type: QuestionType = QuestionType.CHOICE_SINGLE
     difficulty: int = Field(default=3, ge=1, le=5)
-    total_score: float = Field(default=10.0, ge=0)
-    default_score: float | None = Field(default=None, ge=0)
+    total_score: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+    default_score: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     answer: str | None = None
     analysis: str | None = None
     tags: list[str] | None = None
     is_verified: bool = False
-    source_id: int | None = None
-    source_page: int | None = None
+    source_id: int | None = Field(default=None, gt=0)
+    source_page: int | None = Field(default=None, ge=1)
     source_question_no: str | None = Field(default=None, max_length=32)
 
     # 聚合创建子实体
@@ -98,18 +107,18 @@ class QuestionCreate(StrictSchema):
 
 
 class QuestionUpdate(StrictSchema):
-    stem: str | None = Field(default=None, min_length=1)
+    stem: QuestionStem | None = None
     options: list[str] | None = None
     question_type: QuestionType | None = None
     difficulty: int | None = Field(default=None, ge=1, le=5)
-    total_score: float | None = Field(default=None, ge=0)
-    default_score: float | None = Field(default=None, ge=0)
+    total_score: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    default_score: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     answer: str | None = None
     analysis: str | None = None
     tags: list[str] | None = None
     is_verified: bool | None = None
-    source_id: int | None = None
-    source_page: int | None = None
+    source_id: int | None = Field(default=None, gt=0)
+    source_page: int | None = Field(default=None, ge=1)
     source_question_no: str | None = Field(default=None, max_length=32)
 
     # 聚合更新子实体（传入时全量更新，不传保持原样）
@@ -117,6 +126,13 @@ class QuestionUpdate(StrictSchema):
     answers: list[QuestionAnswerInput] | None = None
     knowledge_points: list[QuestionKnowledgeInput] | None = None
     media_items: list[QuestionMediaInput] | None = None
+
+    @field_validator("stem", "question_type", "difficulty", "total_score", "is_verified")
+    @classmethod
+    def reject_explicit_null(cls, value):
+        if value is None:
+            raise ValueError("该字段不能为空；不修改时请省略")
+        return value
 
 
 class QuestionListItem(StrictSchema):
@@ -135,6 +151,10 @@ class QuestionListItem(StrictSchema):
 
 
 class QuestionRead(QuestionListItem):
+    default_score: float | None = None
+    source_id: int | None = None
+    source_page: int | None = None
+    source_question_no: str | None = None
     sub_questions: list[SubQuestionRead] = Field(default_factory=list)
     answers: list[QuestionAnswerRead] = Field(default_factory=list)
     knowledge_points: list[QuestionKnowledgeRead] = Field(default_factory=list)

@@ -1,5 +1,6 @@
 """学生和班级学情分析路由。"""
 
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -117,7 +118,7 @@ def create_targeted_homework(
     if missing:
         raise HTTPException(status_code=404, detail=f"题目 ID {missing} 不存在")
 
-    total_score = len(q_ids) * payload.score_per_question
+    total_score = float(Decimal(str(payload.score_per_question)) * len(q_ids))
 
     # 1. 创建试卷并写入题目快照
     paper = Paper(
@@ -197,7 +198,7 @@ def create_targeted_homework(
 def class_ranking(
     class_: Annotated[Class, Depends(require_class_access)],
     session: Annotated[Session, Depends(get_session)],
-    homework_id: int | None = None,
+    homework_id: Annotated[int | None, Query(gt=0)] = None,
 ) -> list[dict]:
     """有权访问班级的成绩排行。"""
     return get_class_ranking(session, class_.id, homework_id)

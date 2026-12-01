@@ -25,13 +25,16 @@
 from __future__ import annotations
 
 import random
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 from sqlmodel import Session, select
 
 from app.models.paper import Paper, PaperQuestion, PaperStatus
 from app.models.question import Question, QuestionKnowledge, QuestionType
+from app.services.paper_snapshot import capture_paper_snapshots
 
 
 class ConstraintUnsatisfiableError(Exception):
@@ -92,20 +95,19 @@ def plan_paper_generation(session: Session, constraint: dict[str, Any]) -> dict[
     if not requested_types:
         raise ConstraintUnsatisfiableError("组卷必须至少指定一种题型及其数量")
 
-    # 2. 查询题库中未被禁用的题目
-    stmt = select(Question).where(
-        Question.is_active == True,
-        Question.question_type.in_([QuestionType(t) for t in requested_types.keys()]),
+    eligible = (
+        Question.is_active.is_(True),
+        Question.question_type.in_([QuestionType(t) for t in requested_types]),
     )
-    all_qs = session.exec(stmt).all()
-
-    # 3. 关联知识点并过滤禁含知识点
-    q_ids = [q.id for q in all_qs]
+    all_qs = session.exec(select(Question).where(*eligible).order_by(Question.id)).all()
     q_to_kps: dict[int, set[int]] = {q.id: set() for q in all_qs}
-    if q_ids:
+    if all_qs and (required_kps or forbidden_kps):
         qk_rows = session.exec(
-            select(QuestionKnowledge.question_id, QuestionKnowledge.knowledge_point_id).where(
-                QuestionKnowledge.question_id.in_(q_ids)
+            select(QuestionKnowledge.question_id, QuestionKnowledge.knowledge_point_id)
+            .join(Question, QuestionKnowledge.question_id == Question.id)
+            .where(
+                *eligible,
+                QuestionKnowledge.knowledge_point_id.in_(set(required_kps) | set(forbidden_kps)),
             )
         ).all()
         for q_id, kp_id in qk_rows:
@@ -113,17 +115,15 @@ def plan_paper_generation(session: Session, constraint: dict[str, Any]) -> dict[
 
     # 过滤包含禁含知识点的题目
     forbidden_set = set(forbidden_kps)
-    available_qs = [q for q in all_qs if not (q_to_kps.get(q.id, set()) & forbidden_set)]
+    available_qs = [q for q in all_qs if q_to_kps[q.id].isdisjoint(forbidden_set)]
 
     # 4. 按 (题型, 难度) 分桶
     buckets: dict[tuple[str, int], list[Question]] = {}
     type_available_counts: dict[str, int] = {t: 0 for t in requested_types}
     for q in available_qs:
         qt = q.question_type.value
-        key = (qt, q.difficulty)
-        buckets.setdefault(key, []).append(q)
-        if qt in type_available_counts:
-            type_available_counts[qt] += 1
+        buckets.setdefault((qt, q.difficulty), []).append(q)
+        type_available_counts[qt] += 1
 
     # 5. 校验各题型总题量是否足够
     missing_types: dict[str, dict[str, int]] = {}
@@ -137,11 +137,10 @@ def plan_paper_generation(session: Session, constraint: dict[str, Any]) -> dict[
             }
 
     # 6. 校验每个必含知识点是否至少在候选库中存在未被禁含的题目
-    missing_required_kps: list[int] = []
-    for rkp in required_kps:
-        has_cand = any(rkp in q_to_kps.get(q.id, set()) for q in available_qs)
-        if not has_cand:
-            missing_required_kps.append(rkp)
+    available_kps = set()
+    for q in available_qs:
+        available_kps.update(q_to_kps[q.id])
+    missing_required_kps = sorted(set(required_kps) - available_kps)
 
     if missing_types or missing_required_kps:
         error_reasons = []
@@ -171,114 +170,131 @@ def plan_paper_generation(session: Session, constraint: dict[str, Any]) -> dict[
     }
 
 
+def _find_required_coverage(
+    available_qs: list[Question],
+    q_to_kps: dict[int, set[int]],
+    requested_types: dict[str, int],
+    required: frozenset[int],
+    rng: random.Random,
+) -> list[Question]:
+    if not required:
+        return []
+
+    type_indices = {kind: idx for idx, kind in enumerate(requested_types)}
+    candidates = [q for q in available_qs if not required.isdisjoint(q_to_kps[q.id])]
+    rng.shuffle(candidates)
+    # 仅搜索不同的覆盖组合；同题型且覆盖相同知识点的题，在硬约束下可以互换。
+    by_kp: dict[int, list[tuple[Question, int, frozenset[int]]]] = defaultdict(list)
+    seen: set[tuple[int, frozenset[int]]] = set()
+    for q in candidates:
+        signature = (type_indices[q.question_type.value], required & q_to_kps[q.id])
+        if signature in seen:
+            continue
+        seen.add(signature)
+        for kp in signature[1]:
+            by_kp[kp].append((q, *signature))
+
+    State = tuple[frozenset[int], tuple[int, ...]]
+
+    def branches(state: State) -> Iterator[tuple[Question, State]]:
+        uncovered, slots = state
+        fewest = None
+        for kp in sorted(uncovered):
+            options = [option for option in by_kp[kp] if slots[option[1]] > 0]
+            if not options:
+                return
+            if fewest is None or len(options) < len(fewest):
+                fewest = options
+        if fewest is not None:
+            fewest.sort(key=lambda option: len(uncovered & option[2]), reverse=True)
+            for q, type_idx, covered in fewest:
+                remaining = slots[:type_idx] + (slots[type_idx] - 1,) + slots[type_idx + 1:]
+                yield q, (uncovered - covered, remaining)
+
+    start = (required, tuple(requested_types.values()))
+    stack = [(start, branches(start))]
+    path: list[Question] = []
+    impossible: set[State] = set()
+    while stack:
+        state, options = stack[-1]
+        for q, next_state in options:
+            if not next_state[0]:
+                return [*path, q]
+            if next_state not in impossible:
+                path.append(q)
+                stack.append((next_state, branches(next_state)))
+                break
+        else:
+            impossible.add(state)
+            stack.pop()
+            if path:
+                path.pop()
+
+    raise ConstraintUnsatisfiableError(
+        "各必含知识点均有候选题，但无法在指定题型名额内同时覆盖",
+        detail_dict={"conflicting_required_kps": sorted(required)},
+    )
+
+
 def generate_paper_questions(
     plan_data: dict[str, Any],
     seed: int | None = None,
 ) -> list[Question]:
     """第二阶段：按硬约束与难度比例抽题，严格全局去重。"""
-    rng = random.Random(seed) if seed is not None else random.Random()
-
+    rng = random.Random(seed)
     requested_types: dict[str, int] = plan_data["requested_types"]
     difficulty_ratio: dict[str, float] = plan_data["difficulty_ratio"]
-    required_kps: list[int] = plan_data["required_kps"]
-    available_qs: list[Question] = plan_data["available_qs"]
-    q_to_kps: dict[int, set[int]] = plan_data["q_to_kps"]
+    buckets: dict[tuple[str, int], list[Question]] = plan_data["buckets"]
+    selected = _find_required_coverage(
+        plan_data["available_qs"],
+        plan_data["q_to_kps"],
+        requested_types,
+        frozenset(plan_data["required_kps"]),
+        rng,
+    )
+    picked_ids = {q.id for q in selected}
+    picked_counts = Counter((q.question_type.value, q.difficulty) for q in selected)
 
-    selected_questions: list[Question] = []
-    picked_ids: set[int] = set()
-    picked_type_counts: dict[str, int] = {t: 0 for t in requested_types}
-
-    # Step A: 优先覆盖必含知识点（必须在有额度的题型内挑选，避免破坏题型配比）
-    uncovered_required = set(required_kps)
-    for rkp in list(uncovered_required):
-        if rkp not in uncovered_required:
-            continue
-        # 寻找覆盖 rkp 且题型仍有剩余名额的候选
-        cands = [
-            q
-            for q in available_qs
-            if q.id not in picked_ids
-            and rkp in q_to_kps.get(q.id, set())
-            and picked_type_counts[q.question_type.value] < requested_types[q.question_type.value]
-        ]
-        if cands:
-            # 优先挑覆盖其他未覆盖必含知识点较多的题
-            cands.sort(
-                key=lambda q: len(q_to_kps.get(q.id, set()) & uncovered_required),
-                reverse=True,
-            )
-            # 在最佳覆盖候选池中随机挑一个
-            best_overlap = len(q_to_kps.get(cands[0].id, set()) & uncovered_required)
-            best_pool = [
-                q
-                for q in cands
-                if len(q_to_kps.get(q.id, set()) & uncovered_required) == best_overlap
-            ]
-            picked = rng.choice(best_pool)
-
-            selected_questions.append(picked)
-            picked_ids.add(picked.id)
-            picked_type_counts[picked.question_type.value] += 1
-            uncovered_required -= q_to_kps.get(picked.id, set())
-
-    # Step B: 补充各题型所需题量（按难度分布比例抽题）
     for qtype, needed_total in requested_types.items():
-        already_picked = picked_type_counts[qtype]
-        remaining_needed = needed_total - already_picked
-        if remaining_needed <= 0:
+        remaining = needed_total - sum(picked_counts[qtype, d] for d in range(1, 6))
+        if not remaining:
             continue
 
-        # 计算当前题型在各难度下的目标分配数
-        diff_targets = _distribute_difficulty_counts(remaining_needed, difficulty_ratio)
+        pools = {
+            d: [q for q in buckets.get((qtype, d), ()) if q.id not in picked_ids]
+            for d in range(1, 6)
+        }
+        for pool in pools.values():
+            rng.shuffle(pool)
 
-        # 在当前题型中找所有未选题目并按难度归类
-        type_pool = [
-            q
-            for q in available_qs
-            if q.question_type.value == qtype and q.id not in picked_ids
-        ]
-        type_diff_map: dict[int, list[Question]] = {d: [] for d in range(1, 6)}
-        for q in type_pool:
-            type_diff_map[q.difficulty].append(q)
+        targets = _distribute_difficulty_counts(needed_total, difficulty_ratio)
+        shortages: list[tuple[int, int]] = []
+        for d, target in targets.items():
+            wanted = max(0, target - picked_counts[qtype, d])
+            pool = pools[d]
+            count = min(wanted, len(pool))
+            selected.extend(pool.pop() for _ in range(count))
+            remaining -= count
+            if count < wanted:
+                shortages.append((d, wanted - count))
 
-        for d in range(1, 6):
-            rng.shuffle(type_diff_map[d])
+        # 缺桶时优先补最相近难度，只补至原题型名额。
+        for d, shortage in shortages:
+            for other in sorted(pools, key=lambda value: (abs(value - d), value)):
+                count = min(remaining, shortage, len(pools[other]))
+                selected.extend(pools[other].pop() for _ in range(count))
+                shortage -= count
+                remaining -= count
+                if not shortage or not remaining:
+                    break
+            if not remaining:
+                break
 
-        # 按难度抽取
-        for d, count in diff_targets.items():
-            if count <= 0:
-                continue
-            pool = type_diff_map[d]
-            take = min(count, len(pool))
-            for _ in range(take):
-                item = pool.pop()
-                selected_questions.append(item)
-                picked_ids.add(item.id)
-                picked_type_counts[qtype] += 1
-
-        # 若某些难度题目不足导致本题型仍有缺口，在同题型的其他难度中补齐
-        current_type_count = picked_type_counts[qtype]
-        if current_type_count < needed_total:
-            shortage = needed_total - current_type_count
-            remaining_type_candidates = [
-                q
-                for q in available_qs
-                if q.question_type.value == qtype and q.id not in picked_ids
-            ]
-            rng.shuffle(remaining_type_candidates)
-            take = min(shortage, len(remaining_type_candidates))
-            for i in range(take):
-                item = remaining_type_candidates[i]
-                selected_questions.append(item)
-                picked_ids.add(item.id)
-                picked_type_counts[qtype] += 1
-
-    return selected_questions
+    return selected
 
 
 def validate_paper_selection(
     selected: list[Question],
-    constraint: dict[str, Any],
     plan_data: dict[str, Any],
 ) -> None:
     """第三阶段：生成后复核硬约束（去重、题型数量、必含、禁含）。"""
@@ -290,12 +306,10 @@ def validate_paper_selection(
     # 2. 题型数量复核
     actual_type_counts = Counter(q.question_type.value for q in selected)
     requested_types: dict[str, int] = plan_data["requested_types"]
-    for qt, needed in requested_types.items():
-        actual = actual_type_counts.get(qt, 0)
-        if actual != needed:
-            raise ConstraintUnsatisfiableError(
-                f"组卷复核失败：题型[{qt}]数量未达标（要求 {needed} 题，实际选中 {actual} 题）"
-            )
+    if actual_type_counts != requested_types:
+        raise ConstraintUnsatisfiableError(
+            f"组卷复核失败：题型数量未达标（要求 {requested_types}，实际 {dict(actual_type_counts)}）"
+        )
 
     # 3. 禁含知识点复核
     q_to_kps = plan_data["q_to_kps"]
@@ -314,7 +328,8 @@ def validate_paper_selection(
     missing_required = set(plan_data["required_kps"]) - covered_kps
     if missing_required:
         raise ConstraintUnsatisfiableError(
-            f"组卷复核失败：必含知识点未被全部覆盖，缺失: {list(missing_required)}"
+            "组卷复核失败：必含知识点未被全部覆盖",
+            missing_required_kps=sorted(missing_required),
         )
 
 
@@ -343,18 +358,23 @@ def persist_generated_paper(
     scores: list[float] = []
 
     if type_scores:
-        for q in sorted_selected:
-            scores.append(float(type_scores.get(q.question_type.value, 5.0)))
-        total_score = sum(scores)
-    else:
-        # 按总分平摊并保证总和精确等于设定总分
-        if total_questions > 0:
-            base_score = round(total_score / total_questions, 1)
-            scores = [base_score] * total_questions
-            # 补齐微小尾数误差在最后一题上
-            scores[-1] = round(total_score - sum(scores[:-1]), 1)
-        else:
-            scores = []
+        scores = [float(type_scores[q.question_type.value]) for q in sorted_selected]
+        total_score = float(sum(Decimal(str(score)) for score in scores))
+    elif total_questions:
+        total = Decimal(str(total_score))
+        unit = min(Decimal("0.1"), Decimal(1).scaleb(total.as_tuple().exponent))
+        units = int(total / unit)
+        while units < total_questions:
+            unit /= 10
+            units *= 10
+        base_units, remainder = divmod(units, total_questions)
+        base_score = float(unit * base_units)
+        if base_score == 0:
+            raise ConstraintUnsatisfiableError("总分太小，无法给所有题目分配正分值")
+        scores = (
+            [float(unit * (base_units + 1))] * remainder
+            + [base_score] * (total_questions - remainder)
+        )
 
     # 1. 保存 Paper 主表
     paper = Paper(
@@ -371,7 +391,7 @@ def persist_generated_paper(
 
     # 2. 保存 PaperQuestion（包含快照字段）
     pq_list: list[PaperQuestion] = []
-    for order, (q, s) in enumerate(zip(sorted_selected, scores, strict=False), start=1):
+    for order, (q, s) in enumerate(zip(sorted_selected, scores, strict=True), start=1):
         section_name = SECTION_NAMES.get(q.question_type.value, "其他题型")
         pq = PaperQuestion(
             paper_id=paper.id,
@@ -380,13 +400,12 @@ def persist_generated_paper(
             display_order=order,
             score=s,
             stem_snapshot=q.stem,
-            answer_snapshot=q.answer,
-            analysis_snapshot=q.analysis,
-            options_snapshot=q.options,
         )
         session.add(pq)
         pq_list.append(pq)
 
+    session.flush()
+    capture_paper_snapshots(session, list(zip(pq_list, sorted_selected, strict=True)))
     session.flush()
     return paper, pq_list
 
@@ -407,7 +426,7 @@ def generate_paper(
     selected = generate_paper_questions(plan_data, seed=seed)
 
     # 3. validate
-    validate_paper_selection(selected, constraint, plan_data)
+    validate_paper_selection(selected, plan_data)
 
     # 4. persist
     return persist_generated_paper(
@@ -424,26 +443,15 @@ def _distribute_difficulty_counts(
     total: int, ratio_dict: dict[str, float]
 ) -> dict[int, int]:
     """根据难度比例分配题数。"""
-    if total <= 0:
-        return {}
     if not ratio_dict:
         return {3: total}
 
-    counts: dict[int, int] = {}
-    allocated = 0
-    # 按比例倒序计算
-    sorted_ratios = sorted(
-        ratio_dict.items(), key=lambda x: float(x[1]), reverse=True
-    )
-    for d_str, ratio in sorted_ratios:
-        d = int(d_str)
-        c = int(round(total * float(ratio)))
-        counts[d] = c
-        allocated += c
-
-    diff = total - allocated
-    if diff != 0 and counts:
-        first_key = next(iter(counts))
-        counts[first_key] = max(0, counts[first_key] + diff)
-
-    return {k: v for k, v in counts.items() if v > 0}
+    scale = max(ratio_dict.values())
+    weights = {int(d): ratio / scale for d, ratio in ratio_dict.items()}
+    weight_sum = sum(weights.values())
+    quotas = {d: total * ratio / weight_sum for d, ratio in weights.items()}
+    counts = {d: int(quota) for d, quota in quotas.items()}
+    by_remainder = sorted(quotas, key=lambda d: (counts[d] - quotas[d], d))
+    for d in by_remainder[:total - sum(counts.values())]:
+        counts[d] += 1
+    return {d: count for d, count in counts.items() if count}

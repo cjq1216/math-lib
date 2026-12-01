@@ -19,6 +19,7 @@ from app.models.question import (
     QuestionType,
     SubQuestion,
 )
+from app.models.source import Source
 from app.models.user import User
 from app.schemas.common import IdResponse, OkResponse
 from app.schemas.media import QuestionMediaAssociatePayload
@@ -88,6 +89,11 @@ def _validate_media_items(
         raise HTTPException(status_code=422, detail=f"媒体资源不存在: {missing}")
 
 
+def _validate_source(session: Session, source_id: int | None) -> None:
+    if source_id is not None and session.get(Source, source_id) is None:
+        raise HTTPException(status_code=422, detail="题目来源不存在")
+
+
 @router.post("/", response_model=IdResponse, status_code=status.HTTP_201_CREATED)
 def create_question(
     payload: QuestionCreate,
@@ -103,6 +109,7 @@ def create_question(
     media_data = raw_data.pop("media_items", None) or []
 
     # 1. 预校验知识点与媒体合法性
+    _validate_source(session, payload.source_id)
     if payload.knowledge_points:
         _validate_knowledge_points(session, payload.knowledge_points)
     if payload.media_items:
@@ -130,7 +137,7 @@ def create_question(
                 score=sub.get("score", 0.0),
                 answer=sub.get("answer"),
                 analysis=sub.get("analysis"),
-                display_order=sub.get("display_order", index),
+                display_order=index if sub.get("display_order") is None else sub["display_order"],
             )
         )
 
@@ -164,7 +171,7 @@ def create_question(
                 question_id=question.id,
                 media_id=med["media_id"],
                 usage_type=med["usage_type"],
-                display_order=med.get("display_order", index),
+                display_order=index if med.get("display_order") is None else med["display_order"],
                 alt_text=med.get("alt_text"),
                 caption=med.get("caption"),
             )
@@ -232,7 +239,7 @@ def list_questions(
 
     total = session.exec(select(func.count()).select_from(statement.subquery())).one()
     questions = session.exec(
-        statement.order_by(Question.created_at.desc()).offset(skip).limit(limit)
+        statement.order_by(Question.created_at.desc(), Question.id.desc()).offset(skip).limit(limit)
     ).all()
     return {"total": total, "items": [_question_to_dict(item) for item in questions]}
 
@@ -288,6 +295,10 @@ def get_question(
 
     return {
         **_question_to_dict(question),
+        "default_score": question.default_score,
+        "source_id": question.source_id,
+        "source_page": question.source_page,
+        "source_question_no": question.source_question_no,
         "sub_questions": [_sub_question_to_dict(item) for item in sub_questions],
         "answers": [_answer_to_dict(item) for item in answers],
         "knowledge_points": [
@@ -327,6 +338,7 @@ def update_question(
     media_data = raw_data.pop("media_items", None)
 
     # 1. 预校验
+    _validate_source(session, payload.source_id)
     if has_kps and payload.knowledge_points is not None:
         _validate_knowledge_points(session, payload.knowledge_points)
     if has_media and payload.media_items is not None:
@@ -360,7 +372,7 @@ def update_question(
                     score=sub.get("score", 0.0),
                     answer=sub.get("answer"),
                     analysis=sub.get("analysis"),
-                    display_order=sub.get("display_order", index),
+                    display_order=index if sub.get("display_order") is None else sub["display_order"],
                 )
             )
 
@@ -436,7 +448,7 @@ def update_question(
                     question_id=question_id,
                     media_id=med["media_id"],
                     usage_type=med["usage_type"],
-                    display_order=med.get("display_order", index),
+                    display_order=index if med.get("display_order") is None else med["display_order"],
                     alt_text=med.get("alt_text"),
                     caption=med.get("caption"),
                 )
@@ -651,7 +663,7 @@ def set_sub_questions(
                 score=item.score,
                 answer=item.answer,
                 analysis=item.analysis,
-                display_order=index,
+                display_order=item.display_order if item.display_order is not None else index,
             )
         )
     add_audit_event(
