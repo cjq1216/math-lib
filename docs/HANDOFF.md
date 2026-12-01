@@ -268,33 +268,52 @@ API_PROXY_TARGET=http://localhost:8000
 | **R6** | 运维与灾备 | SQLite 安全在线热备份、媒体同步归档、保留策略、原子灾难恢复演练、分层健康探针与请求追踪脱敏 | 已通过 |
 | **交付** | 文档与手册 | 修订 PRD、更新 ADR-008/009、校准 Roadmap、发布 DEPLOYMENT.md 与 BACKUP_RESTORE.md | 已通过 |
 
-验证结果：
+验证结果（2026-12-01 复审后刷新）：
 
 ```text
-Alembic: 0006_question_knowledge_unique_and_media_integrity (head)
-pytest: 77 passed, 0 warnings in 24s
+Alembic: 0007_paper_question_snapshots (head)
+pytest: 101 passed（含 2026-12-01 复审新增回归）
 Ruff 基础规则: passed (0 errors)
-frontend type-check: passed
-frontend lint: passed (0 warnings)
-frontend build: passed（21 个页面全部成功）
+frontend type-check / lint / build: passed（22 个页面全部成功）
 端到端闭环: tests/test_e2e_full_cycle.py 全流程通过
 灾备恢复演练: tests/test_r6_operations_and_backup.py 验证通过
+浏览器实测: 登录/工作台/题库分页筛选/班级名单/按题录分/学情 全链路通过
 ```
+
+## 9. 2026-12-01 全面复审与修复
+
+### 9.1 依赖与构建（阻断级）
+
+- **sqlmodel 封顶 `<0.0.45`、sqlalchemy 封顶 `<2.1`**：sqlmodel 0.0.45 起 `datetime` 字段默认强制时区感知（UTCDateTime），与本项目 naive UTC（`utc_now()`）存储约定冲突，全新环境 `pip install` 直接打挂 63 项测试。已在 `pyproject.toml` 注明升级前提（全量改 `NaiveDatetime` 注解）。
+- **Next 代理尾斜杠死循环**：Next 15.5 默认把 `/api/v1/questions/` 308 到无斜杠，FastAPI 又 307 回带斜杠且 Location 指向后端端口，浏览器全部列表接口 Failed to fetch。修复：`skipTrailingSlashRedirect: true` + 重写规则先匹配带斜杠形式并在 destination 原样补回。
+- **测试会话隔离**：`conftest.py` 将 `SessionLocal`（含 `llm.py` 模块级引用）一并指向测试引擎，BackgroundTasks 工作函数不再误连真实文件库。
+
+### 9.2 后端业务修复
+
+- 试卷导出改为读取逐题结构化快照（`details_snapshot`：小问/多空答案/题型/知识点）+ `paper_question_media` 媒体引用表（迁移 0007，媒体删除保护扩展到试卷引用；旧卷不回填、按历史文本快照导出）；
+- 录分与 Excel 导入统一「本次明细全集替换」语义，杜绝漏题残留旧明细、空提交静默写零分；`teacher_comment` 省略时保留；
+- 学情重算清理失效聚合与薄弱点、班级统计口径修正、针对性出题保底 80% 命中；
+- 组卷约束校验（题型/难度/分值合法性、必含知识点在替换时保持达标）、题目列表稳定排序（created_at, id）；
+- 停用学生禁止加入班级（422）、Excel 学生导入逐列结构化报错并尊重 `class_id`。
+
+### 9.3 前端 UI/易用性
+
+- 全局视觉重构：青绿主色、侧栏工作台布局（移动端网格导航降级）、登录页卡片化 + 标签/自动填充、可访问性（focus-visible、aria-current、role=status/alert、跳转链接）；
+- 题库页：真实分页（20/页，此前固定 limit=50 且无翻页入口）、筛选带标签与清空、知识点加载失败可见可重试；
+- 班级名单：班主任此前误显示「教师列表第一项」，改为读取 `head_teacher_id` 真实渲染，可选教师列表过滤停用账号并支持重试；
+- 录分页：草稿脏标记 + 撤销、按题明细自动汇总只读总分、批量保存逐行报错不再吞失败报成功、Excel 导入前提示丢弃未保存草稿；
+- 会话：logout 期间不再被守护重定向弹回、`next` 回跳做同源校验。
 
 ## 10. 接手后的第一条命令
 
 ```bat
 cd backend
-E:/work/math-lib/backend/.venv/Scripts/python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest -q
 ```
+
 前端生产验证：
+
 ```bat
 cd frontend
 npm run type-check && npm run lint && npm run build
-```
-## 10. 交接后的第一条命令
-
-```bat
-cd backend
-E:/work/math-lib/backend/.venv/Scripts/python.exe -m pytest -q
 ```

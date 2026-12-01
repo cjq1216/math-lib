@@ -57,7 +57,7 @@
 | 层 | 技术 |
 |---|---|
 | 后端 | Python 3.11+、FastAPI、SQLModel、Alembic |
-| 数据库 | SQLite；向量能力规划使用 sqlite-vec |
+| 数据库 | SQLite（向量存 `question_embeddings` 表、在线余弦计算，ADR-006；可切换 PostgreSQL） |
 | 认证 | OAuth2 Bearer access token、HttpOnly refresh cookie、可撤销会话与对象级授权 |
 | LLM | MiniMax、Ollama |
 | 前端 | Next.js 15、React 19、TypeScript、Tailwind CSS |
@@ -85,11 +85,14 @@ math-lib/
 │   ├── src/lib/               # API 客户端和共享类型
 │   └── README.md
 ├── docs/
+│   ├── HANDOFF.md             # 当前交接状态（最高优先级）
 │   ├── PRD.md                 # 产品需求
 │   ├── ARCHITECTURE.md        # 原架构设计
 │   ├── ROADMAP.md             # 原功能路线图
 │   ├── AUDIT_REPORT.md        # 接管调研结论
-│   └── REMEDIATION_PLAN.md     # 当前修复执行计划
+│   ├── REMEDIATION_PLAN.md    # 修复执行计划
+│   ├── DEPLOYMENT.md          # 部署与运维手册
+│   └── BACKUP_RESTORE.md      # 备份与灾难恢复手册
 ├── docker-compose.yml
 ├── start.bat
 └── start.sh
@@ -135,6 +138,7 @@ math-lib/
 ```bash
 cd frontend
 npm install
+copy .env.example .env.local   # Linux/macOS 用 cp；推荐只设 API_PROXY_TARGET
 npm run type-check
 npm run build
 npm run dev
@@ -170,28 +174,110 @@ source .venv/bin/activate
 
 本地后端已通过空库迁移、实际启动、注册、登录、题目创建/读取和重启持久化验证。
 
-## Docker
+## 生产部署
 
-规划启动方式：
+> 完整运维手册：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)；备份与灾备：[docs/BACKUP_RESTORE.md](docs/BACKUP_RESTORE.md)。本节给出部署拓扑、两条标准路径与环境配置速查。
 
-```bash
-docker compose up --build
-```
-
-Dockerfile 和 Compose 配置已完成修正。用户本地没有 Docker Engine，因此 Docker 作为可选部署方式保留，不作为开发或迭代验收门槛。
-
-未来在具备 Docker 的部署环境中，应验证：
+### 部署拓扑
 
 ```text
-空数据卷
-  → 数据库迁移
-  → 后端健康检查
-  → 前端启动
-  → 注册管理员
-  → 登录
-  → 创建并读取题目
-  → 重启后数据仍存在
+浏览器（教师/管理员）
+  └─ HTTPS 反向代理（Nginx/Caddy，可选）
+       └─ Next.js 前端 :3000
+            ├─ /api/v1/*  同源代理 → FastAPI 后端 :8000
+            └─ /static/*  同源代理 → 媒体文件
+                              ├─ SQLite：data/math_bank.db
+                              └─ 媒体目录：data/images/
 ```
+
+API 与静态文件代理由前端 `next.config.ts` 完成，浏览器只访问前端端口，**无需配置 CORS**。若反向代理直转后端，务必保留 `/api/v1` 前缀与 URL 尾斜杠（后端路由以斜杠结尾）。
+
+### 路径 A：Docker Compose（推荐）
+
+```bash
+# 1. 准备后端环境文件（.env 不入库）
+cd backend
+cp .env.example .env
+# 必改：JWT_SECRET_KEY（≥32 位随机串）；使用 AI 切题/打标时补 MINIMAX_API_KEY
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+
+# 2. 根目录一键起
+cd ..
+docker compose up -d --build
+
+# 3. 验证
+curl http://localhost:8000/health/ready   # 期望 200
+# 浏览器打开 http://localhost:3000 → 注册首个管理员
+```
+
+数据全部持久化在 `backend/data/` 绑定挂载（数据库、媒体、日志、备份）；镜像启动命令自动执行 `alembic upgrade head`，升级镜像即完成迁移。
+
+### 路径 B：Linux 裸进程（systemd + PM2）
+
+1. 后端：venv 安装依赖 → 配置 `.env` → systemd 托管。注意两点硬性要求：
+   - **启动前必须手动 `alembic upgrade head`**（`APP_ENV=production` 时应用不会自动迁移）；
+   - **`--workers 1` 单进程**：切题/打标/向量等后台任务在进程内执行，且每个进程启动时会把「运行中」任务自愈标记为失败——多 worker 会误杀其他进程正在跑的任务。
+2. 前端：`npm ci && npm run build` → `pm2 start npm --name math-bank-frontend -- start`。
+3. 反向代理：全部流量转发到前端 3000 端口即可（见 DEPLOYMENT.md §4 的单元文件与 Caddyfile）。
+
+### 路径 C：离线镜像包（服务器无源码、无外网时推荐）
+
+开发机已构建并验证好交付包 `dist/math-bank-deploy-v1.3.0/`（镜像 tar + 编排 + 配置模板 + 一键脚本）：
+
+```bash
+# 1. 上传整个目录
+scp -r dist/math-bank-deploy-v1.3.0 user@server:/opt/math-bank/
+# 2. 服务器上配置环境（必改 JWT_SECRET_KEY，HTTPS 时开 AUTH_COOKIE_SECURE）
+cd /opt/math-bank/math-bank-deploy-v1.3.0
+cp backend.env.production.example backend.env && vi backend.env
+# 3. 一键部署（导入镜像 → 校验配置 → 启动 → 健康探测）
+bash deploy.sh
+```
+
+完整流程（验证、升级、回滚、备份、FAQ）见 [DEPLOYMENT.md §7](docs/DEPLOYMENT.md)。
+
+### 环境变量速查
+
+后端（`backend/.env`，全量清单见 `backend/.env.example`）：
+
+| 变量 | 默认 | 生产必改 | 说明 |
+|---|---|---|---|
+| `APP_ENV` | `development` | ✅ `production` | production 关闭启动自动迁移，需自行执行 Alembic |
+| `APP_DEBUG` | `true` | ✅ `false` | `false` 时自动关闭 `/docs`、`/redoc` |
+| `JWT_SECRET_KEY` | dev 占位 | ✅ 必须 | ≥32 位随机串；泄露等于可伪造任意登录态 |
+| `AUTH_COOKIE_SECURE` | `false` | ✅ HTTPS 部署时 `true` | refresh cookie 仅经 HTTPS 传输 |
+| `AUTH_COOKIE_SAMESITE` | `lax` | 一般不改 | 同源部署 `lax` 即可 |
+| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | 可选 | access token 有效期 |
+| `JWT_REFRESH_TOKEN_EXPIRE_DAYS` | `30` | 可选 | 登录会话有效期 |
+| `DATABASE_URL` | `sqlite:///./data/math_bank.db` | 可选 | 切 PostgreSQL 需安装 `psycopg` |
+| `MEDIA_ROOT` | `./data/images` | 可选 | 媒体落盘目录，必须持久化并纳入备份 |
+| `MEDIA_BASE_URL` | `http://localhost:8000/static` | ✅ 反代场景 | 同源代理部署建议改为 `/static` |
+| `LLM_PROVIDER` / `MINIMAX_API_KEY` | `minimax` / 空 | 可选 | AI 切题、自动打标依赖；不配则相关功能提示未配置 |
+| `EMBEDDING_*` | MiniMax bge-m3 | 可选 | 向量检索；未配置时相似度检索自动降级 |
+| `LOG_LEVEL` / `LOG_FILE` | `INFO` / `./data/logs/app.log` | 可选 | 文件日志仅 production 写入 |
+| `BACKUP_DIR` / `BACKUP_RETENTION_DAYS` / `BACKUP_MAX_COUNT` | `./data/backups` / `30` / `20` | 可选 | 热备份目录与保留策略 |
+| `CORS_ORIGINS` | localhost:3000 | 仅直连时 | 走同源代理不需要；前端设了 `NEXT_PUBLIC_API_BASE` 直连时必须包含该来源 |
+
+前端（`frontend/.env.local` 开发 / `.env.production` 生产）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `API_PROXY_TARGET` | `http://localhost:8000` | 服务端代理目标（next.config 读取，不暴露给浏览器）；Docker 内网为 `http://backend:8000`，compose 已注入 |
+| `NEXT_PUBLIC_API_BASE` | 空 | 建议留空走同源代理；填写则浏览器直连后端，须同步配置后端 `CORS_ORIGINS` 并处理 Cookie 域 |
+
+### 首次启动清单
+
+1. `GET /health/ready` 返回 200（校验数据库连接与数据/媒体/日志/备份目录可写）；
+2. 打开 `/login`：空库时自动显示「创建首个管理员账号」表单；注册成功后公开注册接口**永久关闭**，后续账号由管理员在「用户管理」创建；
+3. 登录跑通最小闭环：录 5～10 题 → 智能组卷 → 建班下发 → 录分 → 查看学情；
+4. 配置每日热备份计划任务（`python -m app.cli.backup create`，见 BACKUP_RESTORE.md）；
+5. 监控系统接入 `/health/live`（存活，10s 级）与 `/health/ready`（就绪，分钟级）。
+
+### 升级与回滚
+
+- 升级前：执行一次热备份（严禁直接 cp 运行中的 SQLite 文件）；
+- 升级后：先跑 `alembic upgrade head` 再启动新版本（Docker 镜像自动执行）；
+- 回滚：代码回退 + `alembic downgrade -1`（确认迁移可逆）；数据损坏时按 BACKUP_RESTORE.md 从最近备份包原子恢复。
 
 ## 验证状态
 
@@ -208,12 +294,14 @@ npm run lint
 npm run build
 ```
 
-当前结果：
+当前结果（2026-12-01 复审后）：
 
-- Alembic 迁移执行到 head（`0006_question_knowledge_unique_and_media_integrity`）；
-- 后端测试全量通过：`pytest` 77 项测试 100% 通过（0 失败，0 警告），覆盖全链路业务端到端 (`test_e2e_full_cycle.py`) 与灾备运维演练 (`test_r6_operations_and_backup.py`)；
+- Alembic 迁移执行到 head（`0007_paper_question_snapshots`），空库升级实测通过；
+- 后端测试全量通过：`pytest` 101 项测试 100% 通过（0 失败），覆盖全链路业务端到端 (`test_e2e_full_cycle.py`) 与灾备运维演练 (`test_r6_operations_and_backup.py`)；
+- 依赖版本已在 `pyproject.toml` 封顶（sqlmodel <0.0.45、sqlalchemy <2.1），全新环境安装即可复现全绿；
 - 代码规范检查：Ruff 基础检查通过（0 错误）；
-- 前端质量：TypeScript 类型检查通过（0 错误）、ESLint 检查通过（0 警告）、生产构建全部 21 个页面成功；
+- 前端质量：TypeScript 类型检查通过（0 错误）、ESLint 检查通过（0 警告）、生产构建全部 22 个页面成功；
+- Chrome 自动化实测：登录/工作台/题库分页筛选/班级名单/按题录分/学情分析全链路通过（含移动端视口）；
 - 生产运维手册：已交付 [部署与运维手册](docs/DEPLOYMENT.md) 与 [备份、保留与灾难恢复手册](docs/BACKUP_RESTORE.md)。
 ## 文档优先级
 
