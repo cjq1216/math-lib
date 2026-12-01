@@ -6,11 +6,14 @@ from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel
+from sqlalchemy import or_, update
 from sqlmodel import Session, func, select
 
 from app.core.database import get_session
 from app.core.datetime_utils import utc_now
 from app.core.dependencies import get_current_user
+from app.models.homework import Homework, HomeworkStatus
 from app.models.paper import Paper, PaperQuestion, PaperQuestionMedia, PaperStatus
 from app.models.question import Question, QuestionKnowledge, QuestionType
 from app.models.user import User
@@ -66,6 +69,30 @@ def _pq_to_dict(pq: PaperQuestion) -> dict:
     }
 
 
+def _assigned_homework_exists(paper_id: int):
+    return select(Homework.id).where(
+        Homework.paper_id == paper_id,
+        or_(Homework.assigned_at.is_not(None), Homework.status != HomeworkStatus.DRAFT),
+    ).exists()
+
+
+def _read_paper_for_write(session: Session, paper_id: int) -> Paper:
+    # SQLite 的首条写语句先取得写锁，与下发作业的写事务串行。
+    # 必须在读取作业关联、题目或媒体之前取锁，并持有到事务结束。
+    session.exec(update(Paper).where(Paper.id == paper_id).values(updated_at=Paper.updated_at))
+    paper = session.get(Paper, paper_id)
+    if paper is None:
+        raise HTTPException(status_code=404, detail="试卷不存在")
+    return paper
+
+
+def _read_editable_paper(session: Session, paper_id: int) -> Paper:
+    paper = _read_paper_for_write(session, paper_id)
+    if session.exec(select(_assigned_homework_exists(paper_id))).one():
+        raise HTTPException(status_code=409, detail="试卷已下发为作业，请复制为新草稿后修改")
+    return paper
+
+
 @router.post("/", response_model=IdResponse, status_code=status.HTTP_201_CREATED)
 def create_paper(
     payload: PaperCreate,
@@ -96,21 +123,39 @@ def create_paper(
     return IdResponse(id=paper.id)
 
 
-@router.get("/", response_model=list[PaperSummary])
+class _PaperPage(BaseModel):
+    items: list[PaperSummary]
+    total: int
+
+
+@router.get("/", response_model=list[PaperSummary] | _PaperPage)
 def list_papers(
     session: Annotated[Session, Depends(get_session)],
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
     paper_status: PaperStatus | None = Query(default=None, alias="status"),
-) -> list[dict]:
-    """列出机构共享试卷。"""
+    keyword: str | None = None,
+    paper_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
+    include_total: bool = False,
+) -> list[dict] | dict:
+    """列出机构共享试卷；include_total 返回同一筛选条件下的分页总数。"""
     statement = select(Paper)
     if paper_status:
         statement = statement.where(Paper.status == paper_status)
+    if search := (keyword or "").strip():
+        statement = statement.where(Paper.title.contains(search, autoescape=True))
+    if paper_id is not None:
+        statement = statement.where(Paper.id == paper_id)
     papers = session.exec(
-        statement.order_by(Paper.created_at.desc()).offset(skip).limit(limit)
+        statement.order_by(Paper.created_at.desc(), Paper.id.desc()).offset(skip).limit(limit)
     ).all()
-    return [_paper_summary(paper) for paper in papers]
+    items = [_paper_summary(paper) for paper in papers]
+    if not include_total:
+        return items
+    total = session.exec(
+        select(func.count()).select_from(statement.with_only_columns(Paper.id).subquery())
+    ).one()
+    return {"items": items, "total": total}
 
 
 @router.get("/{paper_id}", response_model=PaperRead)
@@ -119,9 +164,12 @@ def get_paper(
     session: Annotated[Session, Depends(get_session)],
 ) -> dict:
     """读取试卷详情及题目快照。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
+    row = session.exec(
+        select(Paper, _assigned_homework_exists(paper_id)).where(Paper.id == paper_id)
+    ).one_or_none()
+    if row is None:
         raise HTTPException(status_code=404, detail="试卷不存在")
+    paper, is_frozen = row
     questions = session.exec(
         select(PaperQuestion)
         .where(PaperQuestion.paper_id == paper_id)
@@ -134,6 +182,7 @@ def get_paper(
         "total_score": paper.total_score,
         "duration_minutes": paper.duration_minutes,
         "status": paper.status,
+        "is_frozen": is_frozen,
         "questions": [_pq_to_dict(q) for q in questions],
     }
 
@@ -201,9 +250,7 @@ def publish_paper(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> OkResponse:
     """发布试卷。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    paper = _read_editable_paper(session, paper_id)
     paper.status = PaperStatus.PUBLISHED
     paper.published_at = utc_now()
     paper.updated_at = utc_now()
@@ -303,6 +350,79 @@ def _read_paper_questions(session: Session, paper_id: int) -> list[PaperQuestion
     ))
 
 
+@router.post("/{paper_id}/copy", response_model=IdResponse, status_code=status.HTTP_201_CREATED)
+def copy_paper(
+    paper_id: int,
+    request: Request,
+    session: Annotated[Session, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> IdResponse:
+    """从已有试卷的内容、题目和媒体快照复制出独立草稿。"""
+    source = _read_paper_for_write(session, paper_id)
+    questions = _read_paper_questions(session, paper_id)
+    suffix = "（副本）"
+    draft = Paper(
+        title=f"{source.title[:255 - len(suffix)]}{suffix}",
+        description=source.description,
+        total_score=source.total_score,
+        duration_minutes=source.duration_minutes,
+        constraint_json=source.constraint_json,
+        grade=source.grade,
+        semester=source.semester,
+        tags=source.tags,
+        parent_template_id=source.parent_template_id,
+        question_count=len(questions),
+        notes=source.notes,
+        created_by=current_user.id,
+    )
+    session.add(draft)
+    session.flush()
+
+    copies = {
+        question.id: PaperQuestion(
+            paper_id=draft.id,
+            question_id=question.question_id,
+            section=question.section,
+            display_order=question.display_order,
+            score=question.score,
+            stem_snapshot=question.stem_snapshot,
+            answer_snapshot=question.answer_snapshot,
+            analysis_snapshot=question.analysis_snapshot,
+            options_snapshot=question.options_snapshot,
+            details_snapshot=question.details_snapshot,
+        )
+        for question in questions
+    }
+    session.add_all(copies.values())
+    session.flush()
+    media_rows = session.exec(
+        select(PaperQuestionMedia)
+        .join(PaperQuestion, PaperQuestion.id == PaperQuestionMedia.paper_question_id)
+        .where(PaperQuestion.paper_id == paper_id)
+        .order_by(PaperQuestionMedia.id)
+    )
+    for media in media_rows:
+        session.add(PaperQuestionMedia(
+            paper_question_id=copies[media.paper_question_id].id,
+            media_id=media.media_id,
+            storage_path=media.storage_path,
+            usage_type=media.usage_type,
+            alt_text=media.alt_text,
+        ))
+
+    add_audit_event(
+        session,
+        action="copy",
+        resource_type="paper",
+        actor=current_user,
+        resource_id=draft.id,
+        changes={"source_paper_id": paper_id},
+        request=request,
+    )
+    session.commit()
+    return IdResponse(id=draft.id)
+
+
 def _update_paper_totals(paper: Paper, questions: list[PaperQuestion]) -> None:
     paper.question_count = len(questions)
     paper.total_score = float(sum(Decimal(str(q.score)) for q in questions))
@@ -318,9 +438,7 @@ def reorder_paper_questions(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> OkResponse:
     """批量调整试卷题目的显示顺序。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    paper = _read_editable_paper(session, paper_id)
 
     questions = {row.id: row for row in _read_paper_questions(session, paper_id)}
     moves = {item.paper_question_id: item.display_order for item in payload.items}
@@ -359,9 +477,7 @@ def update_paper_question(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """修改试卷中单道题目的分值、区段或题号，并自动重算试卷总分。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    paper = _read_editable_paper(session, paper_id)
 
     pq = session.get(PaperQuestion, paper_question_id)
     if pq is None or pq.paper_id != paper_id:
@@ -403,9 +519,7 @@ def remove_paper_question(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> OkResponse:
     """从试卷中删除单道题目，自动重排后续题号并重算试卷总分。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    paper = _read_editable_paper(session, paper_id)
 
     pq = session.get(PaperQuestion, paper_question_id)
     if pq is None or pq.paper_id != paper_id:
@@ -447,9 +561,7 @@ def replace_paper_question(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> dict:
     """在试卷中替换题目（可指定目标题号或在题库同类型同难度中智能寻找替补题），写入新快照。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    paper = _read_editable_paper(session, paper_id)
 
     pq = session.get(PaperQuestion, paper_question_id)
     if pq is None or pq.paper_id != paper_id:
@@ -544,9 +656,7 @@ def add_paper_question(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> IdResponse:
     """手动添加单道题目到试卷（写入快照）。"""
-    paper = session.get(Paper, paper_id)
-    if paper is None:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    paper = _read_editable_paper(session, paper_id)
 
     q = session.get(Question, payload.question_id)
     if q is None or not q.is_active:

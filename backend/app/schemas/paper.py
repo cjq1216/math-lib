@@ -89,6 +89,7 @@ class PaperRead(StrictSchema):
     total_score: float
     duration_minutes: int
     status: PaperStatus
+    is_frozen: bool
     questions: list[PaperQuestionRead]
 
 

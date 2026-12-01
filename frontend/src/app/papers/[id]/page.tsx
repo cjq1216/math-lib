@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { http } from "@/lib/api";
+import { ApiError, http } from "@/lib/api";
 import { Badge, Button, Card, CardContent, ErrorBox, Input, Loading, useToast } from "@/components/ui";
 import { MathText } from "@/components/MathText";
 import type { PaperDetail, PaperQuestionItem } from "@/lib/types";
@@ -41,14 +41,35 @@ export default function PaperDetailPage() {
     loadData();
   }, [loadData]);
 
+  function showMutationError(error: unknown, fallback: string) {
+    show(error instanceof Error ? error.message : fallback, "error");
+    if (error instanceof ApiError && error.status === 409) loadData();
+  }
+
   async function publish() {
     if (!id) return;
+    setActionLoading(true);
     try {
       await http.post(`/api/v1/papers/${id}/publish`);
       show("试卷已发布", "success");
       loadData();
     } catch (e) {
-      show(e instanceof Error ? e.message : "发布失败", "error");
+      showMutationError(e, "发布失败");
+    } finally {
+      setActionLoading(false);
+    }
+  }
+
+  async function copyAsDraft() {
+    if (!id) return;
+    setActionLoading(true);
+    try {
+      const draft = await http.post<{ id: number }>(`/api/v1/papers/${id}/copy`);
+      router.push(`/papers/${draft.id}`);
+    } catch (e) {
+      show(e instanceof Error ? e.message : "复制失败", "error");
+    } finally {
+      setActionLoading(false);
     }
   }
 
@@ -80,7 +101,7 @@ export default function PaperDetailPage() {
       setEditingScoreId(null);
       loadData();
     } catch (e) {
-      show(e instanceof Error ? e.message : "分值更新失败", "error");
+      showMutationError(e, "分值更新失败");
     } finally {
       setActionLoading(false);
     }
@@ -97,7 +118,7 @@ export default function PaperDetailPage() {
       show("题目替换成功，已同步更新快照", "success");
       loadData();
     } catch (e) {
-      show(e instanceof Error ? e.message : "替换失败", "error");
+      showMutationError(e, "替换失败");
     } finally {
       setActionLoading(false);
     }
@@ -114,7 +135,7 @@ export default function PaperDetailPage() {
       show("题目已删除，题号与总分已自动重算", "success");
       loadData();
     } catch (e) {
-      show(e instanceof Error ? e.message : "删除失败", "error");
+      showMutationError(e, "删除失败");
     } finally {
       setActionLoading(false);
     }
@@ -132,8 +153,9 @@ export default function PaperDetailPage() {
           <div className="flex items-center gap-3">
             <h1 className="text-2xl font-bold">{data.title}</h1>
             <Badge tone={data.status === "published" ? "success" : "warning"}>
-              {data.status === "published" ? "已发布" : "草稿"}
+              {data.status === "published" ? "已发布" : data.status === "archived" ? "已归档" : "草稿"}
             </Badge>
+            {data.is_frozen && <Badge>已下发 · 只读</Badge>}
           </div>
           <p className="text-sm text-muted-foreground mt-1">
             共 {data.questions.length} 题 · 满分 {data.total_score} 分 · 时长 {data.duration_minutes} 分钟
@@ -163,13 +185,24 @@ export default function PaperDetailPage() {
           <Button variant="outline" size="sm" onClick={() => router.push(`/homework/new?paper_id=${id}`)}>
             下发为作业
           </Button>
-          {data.status !== "published" && (
+          {data.is_frozen && (
+            <Button size="sm" onClick={copyAsDraft} disabled={actionLoading}>
+              复制为新草稿
+            </Button>
+          )}
+          {!data.is_frozen && data.status !== "published" && (
             <Button size="sm" onClick={publish} disabled={actionLoading}>
               发布试卷
             </Button>
           )}
         </div>
       </div>
+
+      {data.is_frozen && (
+        <p className="text-sm text-muted-foreground">
+          此试卷已下发，题目、顺序和分值不可修改。可复制为新草稿，修改副本不会影响原作业。
+        </p>
+      )}
 
       {/* 试题列表与题目微调 */}
       <Card>
@@ -183,7 +216,7 @@ export default function PaperDetailPage() {
                 <div className="flex items-center gap-2 text-xs">
                   <span className="font-semibold text-foreground text-sm">{q.display_order}.</span>
                   {q.section && <Badge>{q.section}</Badge>}
-                  {editingScoreId === q.id ? (
+                  {!data.is_frozen && editingScoreId === q.id ? (
                     <div className="flex items-center gap-1">
                       <Input
                         type="number"
@@ -214,40 +247,44 @@ export default function PaperDetailPage() {
                   ) : (
                     <div className="flex items-center gap-1.5">
                       <span className="font-mono text-primary font-medium">{q.score} 分</span>
-                      <button
-                        type="button"
-                        className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
-                        onClick={() => {
-                          setEditingScoreId(q.id);
-                          setNewScoreVal(String(q.score));
-                        }}
-                      >
-                        [改分]
-                      </button>
+                      {!data.is_frozen && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                          onClick={() => {
+                            setEditingScoreId(q.id);
+                            setNewScoreVal(String(q.score));
+                          }}
+                        >
+                          [改分]
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 px-2 text-xs"
-                    onClick={() => replaceQuestion(q)}
-                    disabled={actionLoading}
-                  >
-                    替换题目
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 px-2 text-xs text-red-600 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/30"
-                    onClick={() => deleteQuestion(q)}
-                    disabled={actionLoading}
-                  >
-                    删除
-                  </Button>
-                </div>
+                {!data.is_frozen && (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => replaceQuestion(q)}
+                      disabled={actionLoading}
+                    >
+                      替换题目
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs text-red-600 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/30"
+                      onClick={() => deleteQuestion(q)}
+                      disabled={actionLoading}
+                    >
+                      删除
+                    </Button>
+                  </div>
+                )}
               </div>
 
               {/* 题干快照展示 */}

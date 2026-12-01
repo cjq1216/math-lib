@@ -1,14 +1,14 @@
 """学生录入、查询和 Excel 批量导入。"""
 
 import io
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import or_
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from app.core.database import get_session
 from app.core.datetime_utils import utc_now
@@ -96,18 +96,26 @@ def create_student(
     return _student_to_dict(student)
 
 
-@router.get("/", response_model=list[StudentRead])
+class _StudentPage(BaseModel):
+    items: list[StudentRead]
+    total: int
+
+
+@router.get("/", response_model=list[StudentRead] | _StudentPage)
 def list_students(
     session: Annotated[Session, Depends(get_session)],
     current_user: Annotated[User, Depends(get_current_user)],
     grade: int | None = Query(default=None, ge=7, le=9),
-    is_active: bool = True,
+    is_active: bool | Literal["all"] = True,
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     keyword: str | None = None,
-) -> list[dict]:
+    include_total: bool = False,
+) -> list[dict] | dict:
     """管理员查看全部；教师仅查看任教班级的在班学生。"""
-    statement = select(Student).where(Student.is_active == is_active)
+    statement = select(Student)
+    if is_active != "all":
+        statement = statement.where(Student.is_active == is_active)
     if current_user.role == UserRole.TEACHER:
         statement = (
             statement.join(ClassStudent, ClassStudent.student_id == Student.id)
@@ -124,14 +132,21 @@ def list_students(
         )
     if grade:
         statement = statement.where(Student.grade == grade)
-    if keyword:
+    if search := (keyword or "").strip():
         statement = statement.where(
-            Student.name.contains(keyword) | Student.student_no.contains(keyword)
+            Student.name.contains(search, autoescape=True)
+            | Student.student_no.contains(search, autoescape=True)
         )
     students = session.exec(
         statement.order_by(Student.grade, Student.student_no).offset(skip).limit(limit)
     ).all()
-    return [_student_to_dict(student) for student in students]
+    items = [_student_to_dict(student) for student in students]
+    if not include_total:
+        return items
+    total = session.exec(
+        select(func.count()).select_from(statement.with_only_columns(Student.id).subquery())
+    ).one()
+    return {"items": items, "total": total}
 
 
 @router.get("/template", response_class=StreamingResponse)

@@ -266,6 +266,7 @@ export interface PaperDetail {
   total_score: number;
   duration_minutes: number;
   status: string;
+  is_frozen: boolean;
   questions: PaperQuestionItem[];
 }
 

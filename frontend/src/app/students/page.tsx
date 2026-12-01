@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { http, qs } from "@/lib/api";
 import {
   Badge,
   Button,
@@ -13,38 +12,25 @@ import {
   Loading,
   Select,
 } from "@/components/ui";
+import { PAGE_SIZE, usePagedList } from "@/lib/usePagedList";
 import type { Student } from "@/lib/types";
 
 type StatusFilter = "all" | "active" | "disabled";
 
 export default function StudentsPage() {
-  const [items, setItems] = React.useState<Student[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState("");
+  const [page, setPage] = React.useState(1);
 
   const [keyword, setKeyword] = React.useState("");
   const [grade, setGrade] = React.useState<string>("");
   const [status, setStatus] = React.useState<StatusFilter>("active");
 
-  const load = React.useCallback(() => {
-    setLoading(true);
-    setError("");
-    const params: Record<string, string | number> = { limit: 100 };
-    if (keyword.trim()) params.keyword = keyword.trim();
-    if (grade) params.grade = Number(grade);
-    if (status !== "all") params.is_active = status === "active" ? "true" : "false";
-    http
-      .get<Student[]>(`/api/v1/students/${qs(params)}`)
-      .then((d) => setItems(Array.isArray(d) ? d : []))
-      .catch((e) => setError(e instanceof Error ? e.message : "加载失败"))
-      .finally(() => setLoading(false));
-  }, [keyword, grade, status]);
-
-  // 防抖刷新（关键词）
-  React.useEffect(() => {
-    const t = setTimeout(load, 350);
-    return () => clearTimeout(t);
-  }, [load]);
+  const { items, total, lastPage, loading, error, refresh } = usePagedList<Student>(
+    "/api/v1/students/",
+    { keyword: keyword.trim(), grade, is_active: status === "all" ? "all" : status === "active" },
+    page,
+    setPage,
+  );
+  const firstItem = (page - 1) * PAGE_SIZE + 1;
 
   return (
     <div className="space-y-4">
@@ -63,28 +49,31 @@ export default function StudentsPage() {
       <Card className="p-4">
         <div className="grid gap-3 md:grid-cols-4">
           <Input
+            aria-label="搜索姓名或学号"
+            type="search"
             placeholder="搜索姓名 / 学号"
             value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
+            onChange={(e) => { setKeyword(e.target.value); setPage(1); }}
           />
-          <Select value={grade} onChange={(e) => setGrade(e.target.value)}>
+          <Select aria-label="年级" value={grade} onChange={(e) => { setGrade(e.target.value); setPage(1); }}>
             <option value="">全部年级</option>
             {[7, 8, 9].map((g) => (
               <option key={g} value={g}>{g} 年级</option>
             ))}
           </Select>
-          <Select value={status} onChange={(e) => setStatus(e.target.value as StatusFilter)}>
+          <Select aria-label="在用状态" value={status} onChange={(e) => { setStatus(e.target.value as StatusFilter); setPage(1); }}>
             <option value="active">在用</option>
             <option value="disabled">已停用</option>
             <option value="all">全部状态</option>
           </Select>
-          <Button variant="outline" onClick={load}>刷新</Button>
+          <Button type="button" variant="outline" disabled={loading} onClick={refresh}>{error ? "重试加载" : "刷新"}</Button>
         </div>
       </Card>
 
-      {error && <ErrorBox message={error} />}
-
-      {loading ? (
+      {!error && !loading && <p role="status" className="text-sm text-muted-foreground">共 {total} 名学生</p>}
+      {error ? (
+        <div role="alert"><ErrorBox message={error} /></div>
+      ) : loading ? (
         <Loading />
       ) : items.length === 0 ? (
         <Empty
@@ -121,6 +110,17 @@ export default function StudentsPage() {
             </Link>
           ))}
         </div>
+      )}
+      {(lastPage > 1 || (loading && page > 1)) && !error && (
+        <nav aria-label="学生分页" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background p-3">
+          <span className="text-sm text-muted-foreground" role="status">
+            {loading ? "正在加载学生…" : `第 ${page} / ${lastPage} 页 · 第 ${firstItem}–${firstItem + items.length - 1} 名`}
+          </span>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" disabled={loading || page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+            <Button type="button" variant="outline" disabled={loading || page >= lastPage} onClick={() => setPage(page + 1)}>下一页</Button>
+          </div>
+        </nav>
       )}
     </div>
   );
