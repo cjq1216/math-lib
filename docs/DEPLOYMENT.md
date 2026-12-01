@@ -1,7 +1,7 @@
 # 部署与运维手册 (DEPLOYMENT.md)
 
 > 系统：初中数学题库与学情分析系统  
-> 版本：v1.3 (2026-12-01 复审修订：修正 Caddy `handle_path` 剥前缀导致 API 全量 404、systemd 多 worker 误杀后台任务、production 缺失启动前迁移三处配置错误)  
+> **服务器 Agent 接手离线部署：直接执行第 7 节**。不需要源码、Python、Node.js，也不要执行第 5 节的源码构建命令。
 > 适用环境：Windows 10/11 本地开发、Linux (Ubuntu/Debian) 生产服务器、Docker 容器化部署
 
 ---
@@ -228,105 +228,134 @@ exam.your-institution.com {
 
 ---
 
-## 7. 离线镜像包部署（推荐：服务器无需源码与外网）
+## 7. 从离线 tar 包部署到 Docker 服务器
 
-开发机执行 `docker build` 后已产出标准部署包 `dist/math-bank-deploy-v1.3.0/`（该目录被 gitignore，属交付产物，随版本重新构建）：
+### 7.1 上传交付物（开发机）
 
-```text
-math-bank-deploy-v1.3.0/
-├── images/math-bank-images-v1.3.0.tar   # 前后端镜像（docker save 导出，约 137 MB；解压后 backend 244MB + frontend 356MB）
-├── docker-compose.yml                   # 镜像版编排：命名卷持久化、健康探针、依赖顺序
-├── backend.env.production.example       # 生产环境配置模板（含必改项说明）
-└── deploy.sh                            # 一键导入 + 配置校验 + 启动 + 就绪探测
-```
+从 `dist/` 选定本次发布的 **`math-bank-deploy-*.tar` 和同名 `.tar.sha256`**，保持原文件名。它是完整部署包，不是可直接 `docker load` 的镜像。把本指南也交给服务器 Agent（指南不在包内）。
 
-### 7.1 服务器前置要求
-
-| 项目 | 要求 | 自检命令 |
-|---|---|---|
-| Docker Engine | ≥ 24 | `docker --version` |
-| Docker Compose | v2（子命令形式） | `docker compose version` |
-| 端口 | 3000 对外开放；8000 仅绑 127.0.0.1 | `ss -ltnp \| grep -E '3000\|8000'` |
-| 磁盘 | ≥ 5 GB 空闲（镜像解压约 600 MB + 数据卷增长） | `df -h` |
-
-### 7.2 上传部署包
-
-在开发机（Windows PowerShell 示例）：
-
-```powershell
-scp -r dist\math-bank-deploy-v1.3.0 user@server:/opt/math-bank/
-```
-
-### 7.3 服务器端配置
+在服务器准备仅部署账号可写的 `/opt/math-bank/incoming`，每次上传使用一个**新空目录**。以下为开发机 Bash 示例，替换实际文件名和 SSH 目标：
 
 ```bash
-cd /opt/math-bank/math-bank-deploy-v1.3.0
-cp backend.env.production.example backend.env
-vi backend.env
+PACKAGE='dist/本次部署包的完整文件名.tar'
+HOST='部署用户@服务器'
+DEST="/opt/math-bank/incoming/$(basename "$PACKAGE" .tar)"
+ssh "$HOST" "mkdir -p /opt/math-bank/incoming && mkdir '$DEST'" &&
+scp "$PACKAGE" "$PACKAGE.sha256" docs/DEPLOYMENT.md "$HOST:$DEST/"
 ```
 
-必须处理的两项：
+### 7.2 校验并解包（以下均在服务器 Bash 执行）
 
-1. **`JWT_SECRET_KEY`**：替换占位值为随机密钥（服务器上也能生成）：
-   ```bash
-   docker run --rm math-bank-backend:v1.3.0 python -c "import secrets;print(secrets.token_urlsafe(48))"
-   ```
-2. **HTTPS 正式域名**：将 `AUTH_COOKIE_SECURE=true`；纯 IP/内网 HTTP 访问保持 `false`，否则登录会话 Cookie 不会下发。
-
-按需补充 `MINIMAX_API_KEY` / `EMBEDDING_API_KEY`（不填则 AI 切题、自动打标、向量检索自动禁用，其余功能不受影响）。
-
-### 7.4 启动
+先进入本次上传目录。后续命令在同一个 shell 执行；任一步失败即停止。需要 Linux/amd64、可访问 Docker Engine 的账号、Compose v2、`curl` 和 GNU `sha256sum`。首次部署确认 3000 和 127.0.0.1:8000 可用；升级时应由旧实例占用，不要终止不明服务。
 
 ```bash
+set -euo pipefail
+docker info --format '{{.OSType}}/{{.Architecture}}'
+docker compose version
+shopt -s nullglob
+packages=(math-bank-deploy-*.tar)
+[[ ${#packages[@]} == 1 ]] || { echo '需要且仅能有一个外层部署 tar'; exit 1; }
+pkg=${packages[0]}
+sha256sum -c "$pkg.sha256"
+release=${pkg%.tar}
+[[ ! -e "$release" ]] || { echo '发布目录已存在，勿覆盖旧配置'; exit 1; }
+tar -xf "$pkg"
+cd "$release"
+test -f deploy.sh && test -f docker-compose.yml && test -f backend.env.production.example
+```
+
+### 7.3 先区分首次部署和升级
+
+**首次部署**：确认没有历史实例或待复用的数据卷，再创建配置。固定项目名，使以后升级不受目录名变化影响。
+
+```bash
+export COMPOSE_PROJECT_NAME=math-bank
+umask 077
+install -m 600 backend.env.production.example backend.env
+```
+
+**升级现有离线部署**：不要执行上面的首次部署命令。在旧实例运行时取得真实项目名、挂载卷与配置目录，先备份，再复制原环境文件。无法确认旧卷、旧配置或备份成功时停止，不要改按首次部署处理。
+
+```bash
+project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' math-bank-backend)
+old_dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' math-bank-backend)
+old_volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' math-bank-backend)
+[[ -n "$project" && -n "$old_volume" && -f "$old_dir/backend.env" ]]
+export COMPOSE_PROJECT_NAME="$project"
+docker exec math-bank-backend python -m app.cli.backup create
+install -m 600 "$old_dir/backend.env" backend.env
+```
+
+将刚生成的备份 ZIP 另存到卷外，保留旧包和旧配置。若旧部署自定义了卷名、绑定目录或端口，先让新编排匹配原配置，再继续。
+
+### 7.4 配置 `backend.env`
+
+使用受控编辑器或密钥管理工具写入，**不要将密钥、完整环境文件或展开后的 Compose 配置输出到日志或对话**。升级只补缺失项，不重新生成已有密钥。
+
+| 配置项 | 操作 |
+|---|---|
+| `JWT_SECRET_KEY` | 首次部署必须替换 `CHANGE_ME…`，使用密钥管理器生成并保存至少 32 字节的随机密钥。升级保留原值，否则已有会话失效。 |
+| `APP_DEBUG` | 显式添加或设置 `APP_DEBUG=false`。`APP_ENV=production` 已由 Compose 注入。 |
+| `AUTH_COOKIE_SECURE` | 浏览器使用正式 HTTPS 域名时设 `true`；受信内网临时 HTTP 验收设 `false`。`AUTH_COOKIE_SAMESITE=lax`。 |
+| `MINIMAX_API_KEY` | AI 切题、自动打标和生成题目向量共用此密钥。配置位置与生效步骤见下方；不使用 AI 可留空。 |
+| `DATABASE_URL` / `MEDIA_ROOT` / `BACKUP_DIR` | 首次沿用模板，数据均在 `/app/data` 卷内；升级保留原路径。前端通过同源代理访问后端，无需额外配置前端 `.env`。 |
+
+#### 大模型 API Key 配在哪里？
+
+编辑服务器上**解包后的发布目录**中的 `backend.env`，它与 `docker-compose.yml`、`deploy.sh` 同级。找到 `MINIMAX_API_KEY=`，在等号后填入供应商签发的真实密钥。不要改 `.example` 模板，不要写到前端，也不要把密钥发给 Agent。当前后端生成向量也使用 `MINIMAX_API_KEY`；只填写模板里的 `EMBEDDING_API_KEY` 不会生效。
+
+#### 如何配置 API 根地址、对话模型和向量模型？
+
+在同一个 `backend.env` 中添加或修改以下三行。示例是后端默认值；使用其他 OpenAI 兼容服务时，请改成供应商提供的根地址和模型 ID。
+
+```dotenv
+MINIMAX_BASE_URL=https://api.minimaxi.com/v1
+MINIMAX_MODEL=MiniMax-Text-01
+EMBEDDING_MODEL=bge-m3
+```
+
+- `MINIMAX_BASE_URL`：对话和向量请求共用的 API 根地址。保留供应商要求的路径前缀（如 `/v1`），不要填完整端点；后端会分别追加 `/chat/completions` 和 `/embeddings`。
+- `MINIMAX_MODEL`：切题、自动打标使用的对话模型 ID。
+- `EMBEDDING_MODEL`：生成题目向量使用的模型 ID。变更后，新旧模型的向量不会互相比对；需要跨题库查重时，应为旧题补算新模型的向量。
+
+默认 `EMBEDDING_PROTOCOL=openai` 保留上述兼容网关行为。如果聊天和向量都要直连 MiniMax，聊天地址使用官方 `MINIMAX_BASE_URL`，聊天模型使用账户已开通的型号；在**包含原生向量适配的后端镜像**中另设：
+
+```dotenv
+EMBEDDING_PROTOCOL=minimax_native
+EMBEDDING_MODEL=embo-01
+MINIMAX_GROUP_ID=填写同一账号的平台组ID
+```
+
+原生模式使用同一个 `MINIMAX_API_KEY`，按[官方向量协议](https://platform.minimaxi.com/document/embeddings?key=66718fbfa427f0c8a5701627)请求 `https://api.minimax.chat/v1/embeddings`，不使用聊天网关地址。题库保存 `db` 类型的 1536 维向量，用于题与题之间的比较。两种模式均不另读 `EMBEDDING_API_KEY`。已使用官方 `MiniMax-M3.1-Flash` 验证切题、打标与 `embo-01` 向量生成；部署时仍需确认自己的账号权限。已有题目的打标只生成建议，须由教师在编辑页确认应用。
+
+若交付包的 `backend.env.production.example` 已预填 `MiniMax-M3.1-Flash`、`minimax_native` 和 `embo-01`，首次部署使用 MiniMax 官方服务只需填入 API Key 和 Group ID。升级保留原环境文件；只有在明确切换供应商时才修改模型配置。
+
+首次部署直接继续 §7.5。若服务已经运行，在当前发布目录、沿用运行中实例的 Compose 项目名，重建后端容器以重新读取环境文件（单纯 `restart` 不会加载新值）：
+
+```bash
+project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' math-bank-backend)
+test -n "$project" && docker compose -p "$project" up -d --no-deps --force-recreate backend
+```
+
+### 7.5 导入镜像、启动并验收
+
+```bash
+docker compose config --quiet
 bash deploy.sh
+docker compose ps
+curl -fsS http://127.0.0.1:8000/health/ready
+curl -fsS http://127.0.0.1:3000/api/v1/auth/bootstrap-status
 ```
 
-脚本依次执行：`docker load` 导入镜像 → 校验 `backend.env` 存在且密钥非占位 → `docker compose up -d` → 轮询 `/health/ready` 直至就绪。后端容器启动时自动执行 `alembic upgrade head`（空卷即全新建库）。
+`deploy.sh` 导入 **`images/` 内层镜像 tar** 并执行 `docker compose up -d`；后端启动前自动执行数据库迁移。不需要 `docker pull` 或 `--build`。
 
-### 7.5 部署后验证
+- **首次部署**：预期 `has_users=false`。先限制外部访问，打开前端完成首个管理员注册，确认 `has_users=true` 后再对用户开放。正式 HTTPS 反代见 §4.3。
+- **升级**：预期 `has_users=true`（旧库已有用户）。核对下面命令输出与升级前的 `$old_volume` 相同，并登录确认能看到原班级或作业。如果出现注册页，**不要注册**；先停止新实例并排查项目名及挂载卷。
 
 ```bash
-curl http://127.0.0.1:8000/health/ready          # 期望 200
-curl http://localhost:3000/api/v1/auth/bootstrap-status  # 期望 {"has_users":false}
+docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' math-bank-backend
 ```
 
-浏览器打开 `http://<服务器IP>:3000`：
+启动失败先看 `docker compose logs --tail=100 backend frontend`，分享前脱敏。不要执行 `docker compose down -v`、删除卷或反复初始化。迁移后的数据库不保证兼容旧镜像；需回退时，按[灾备手册](BACKUP_RESTORE.md)在维护窗口恢复升级前的数据库和媒体。
 
-1. 自动进入登录页并显示「创建首个管理员账号」→ 注册（**该入口注册成功后永久关闭**）；
-2. 跑通最小闭环：录 5～10 题 → 智能组卷 → 建班下发 → 录分 → 查看学情；
-3. 确认 `docker compose ps` 两容器均为 `healthy/running`。
-
-### 7.6 升级与回滚
-
-```bash
-# 升级：先热备份，再替换包并重启
-docker compose exec backend python -m app.cli.backup create
-# （上传新版本包后）
-cd /opt/math-bank/math-bank-deploy-v<新版本>
-bash deploy.sh          # docker load 新镜像 + up -d，迁移自动执行
-
-# 回滚：加载旧版本镜像 tar 后指定旧 tag 重启
-docker load -i images/math-bank-images-v<旧版本>.tar
-docker compose up -d    # compose 文件写死的 tag 需与目标版本一致
-```
-
-> 数据库迁移只向前不回退：回滚代码版本前，若新版迁移已执行，请评估 `alembic downgrade -1` 或直接使用升级前的热备份包恢复（见 `BACKUP_RESTORE.md`）。
-
-### 7.7 数据与备份位置
-
-| 数据 | 位置 | 说明 |
-|---|---|---|
-| SQLite 数据库、媒体、日志、备份 | Docker 命名卷 `math_bank_data`（容器内 `/app/data`） | 删除容器不丢数据；`docker compose down` 不带 `-v` 即保留 |
-| 查看卷 | `docker volume inspect math-bank-deploy-v130_math_bank_data` | 宿主机实际路径在 `/var/lib/docker/volumes/...` |
-
-建议将 `docker compose exec backend python -m app.cli.backup create` 加入 crontab 每日执行，备份 ZIP（数据库 + 媒体 + SHA256 清单）落在卷内 `data/backups/`，并按 `BACKUP_RESTORE.md` 定期把备份复制到异地。
-
-### 7.8 常见问题
-
-| 症状 | 原因 | 处理 |
-|---|---|---|
-| 页面能开、接口全部 Failed to fetch | 反向代理用 `handle_path` 剥掉了 `/api/v1` 前缀 | 按 §4.3 全部流量转发前端 3000 |
-| 登录后刷新掉线 | HTTPS 下 `AUTH_COOKIE_SECURE=false`，或 HTTP 下误设 `true` | 与访问协议保持一致 |
-| 切题/打标任务一直中断失败 | 起了多个后端 worker 或多实例共用一库 | 本包默认单实例单 worker，勿改 |
-| `deploy.sh` 报缺少 backend.env | 未复制模板 | 按 §7.3 操作 |
-| 3000 被占用 | 端口冲突 | 修改 compose 中 frontend `ports` 映射宿主端口 |
+**交接结果**：只记录部署包名、校验结果、Compose 项目名、数据卷名、访问地址和两项探针结果；不要记录密钥。

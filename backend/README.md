@@ -57,8 +57,11 @@ backend/
 | 学生 | `/api/v1/students` | 基础管理和 Excel 批量导入 |
 | 作业 | `/api/v1/homework` | 下发名单快照、双版本 Excel 导入与每题成绩明细 |
 | 学情 | `/api/v1/analytics` | 掌握度趋势、薄弱点 Top 5、针对性练习生成 |
-| LLM | `/api/v1/llm` | Word/PDF 文档提取、切题打标、纯线上向量检索 |
-| 系统运维 | `/api/v1/system` | SQLite 安全热备份、清单自检、保留策略清理、灾难恢复 |
+| LLM | `/api/v1/llm` | Word/PDF 文档提取、切题、生成待确认的打标建议、向量生成与相似题检索 |
+| 系统运维 | `/api/v1/system` | SQLite 热备份、清单校验与保留策略；恢复须停服后使用 CLI |
+
+已有题目的 `POST /api/v1/llm/tag` 只生成建议，不修改题库。教师确认后调用 `POST /api/v1/questions/{id}/apply-suggestions`，仅提交选中的 `question_type`、`difficulty`、`tags`、`knowledge_point_ids`；标签与正式知识点去重追加，保留已有关系的主次和权重。
+
 ## 环境配置
 
 配置类位于 `app/core/config.py`，通过环境变量或 `.env` 注入。
@@ -78,10 +81,9 @@ backend/
 | `AUTH_COOKIE_SECURE` | 是否强制 refresh cookie 仅 HTTPS；production 始终启用 |
 | `MEDIA_ROOT` | `./data/images` |
 | `MEDIA_BASE_URL` | 媒体公开地址 |
-| `LLM_PROVIDER` | `minimax` 或 `ollama` |
-| `MINIMAX_API_KEY` | MiniMax Key |
-| `OLLAMA_BASE_URL` | Ollama 服务地址 |
-| `EMBEDDING_API_KEY` | Embedding Key |
+| `MINIMAX_API_KEY` / `MINIMAX_BASE_URL` / `MINIMAX_MODEL` | 对话密钥、API 根地址和模型 ID（已实测 `MiniMax-M3.1-Flash`） |
+| `EMBEDDING_PROTOCOL` / `EMBEDDING_MODEL` | 默认 `openai` / `bge-m3`；原生 MiniMax 设 `minimax_native` / `embo-01` |
+| `MINIMAX_GROUP_ID` | 原生向量必填；与对话共用 `MINIMAX_API_KEY`，不读取独立的 `EMBEDDING_API_KEY` |
 | `CORS_ORIGINS` | 允许的前端来源 |
 
 `.env.example` 已在 R0 改为可直接复制的纯 dotenv 模板。

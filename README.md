@@ -222,19 +222,9 @@ curl http://localhost:8000/health/ready   # 期望 200
 
 ### 路径 C：离线镜像包（服务器无源码、无外网时推荐）
 
-开发机已构建并验证好交付包 `dist/math-bank-deploy-v1.3.0/`（镜像 tar + 编排 + 配置模板 + 一键脚本）：
+上传本次的 `math-bank-deploy-*.tar`、同名 `.tar.sha256` 和 `docs/DEPLOYMENT.md`。在服务器上先验证 SHA256 校验和、解外层包，再配置 `backend.env` 并运行 `deploy.sh` 导入内层镜像。升级必须先备份，保留原 Compose 项目名和数据卷。
 
-```bash
-# 1. 上传整个目录
-scp -r dist/math-bank-deploy-v1.3.0 user@server:/opt/math-bank/
-# 2. 服务器上配置环境（必改 JWT_SECRET_KEY，HTTPS 时开 AUTH_COOKIE_SECURE）
-cd /opt/math-bank/math-bank-deploy-v1.3.0
-cp backend.env.production.example backend.env && vi backend.env
-# 3. 一键部署（导入镜像 → 校验配置 → 启动 → 健康探测）
-bash deploy.sh
-```
-
-完整流程（验证、升级、回滚、备份、FAQ）见 [DEPLOYMENT.md §7](docs/DEPLOYMENT.md)。
+完整操作见 [DEPLOYMENT.md §7](docs/DEPLOYMENT.md#7-从离线-tar-包部署到-docker-服务器)。
 
 ### 环境变量速查
 
@@ -252,8 +242,8 @@ bash deploy.sh
 | `DATABASE_URL` | `sqlite:///./data/math_bank.db` | 可选 | 切 PostgreSQL 需安装 `psycopg` |
 | `MEDIA_ROOT` | `./data/images` | 可选 | 媒体落盘目录，必须持久化并纳入备份 |
 | `MEDIA_BASE_URL` | `http://localhost:8000/static` | ✅ 反代场景 | 同源代理部署建议改为 `/static` |
-| `LLM_PROVIDER` / `MINIMAX_API_KEY` | `minimax` / 空 | 可选 | AI 切题、自动打标依赖；不配则相关功能提示未配置 |
-| `EMBEDDING_*` | MiniMax bge-m3 | 可选 | 向量检索；未配置时相似度检索自动降级 |
+| `MINIMAX_API_KEY` / `MINIMAX_BASE_URL` / `MINIMAX_MODEL` | 空 / MiniMax 官方地址 / 后端默认模型 | 使用 AI 时按供应商配置 | 切题和自动打标；官方接口已验证 `MiniMax-M3.1-Flash` |
+| `EMBEDDING_PROTOCOL` / `EMBEDDING_MODEL` / `MINIMAX_GROUP_ID` | `openai` / `bge-m3` / 空 | 官方原生模式改为 `minimax_native` / `embo-01` / 账号组 ID | 原生模式和对话共用 `MINIMAX_API_KEY`，生成 1536 维向量 |
 | `LOG_LEVEL` / `LOG_FILE` | `INFO` / `./data/logs/app.log` | 可选 | 文件日志仅 production 写入 |
 | `BACKUP_DIR` / `BACKUP_RETENTION_DAYS` / `BACKUP_MAX_COUNT` | `./data/backups` / `30` / `20` | 可选 | 热备份目录与保留策略 |
 | `CORS_ORIGINS` | localhost:3000 | 仅直连时 | 走同源代理不需要；前端设了 `NEXT_PUBLIC_API_BASE` 直连时必须包含该来源 |
@@ -277,7 +267,7 @@ bash deploy.sh
 
 - 升级前：执行一次热备份（严禁直接 cp 运行中的 SQLite 文件）；
 - 升级后：先跑 `alembic upgrade head` 再启动新版本（Docker 镜像自动执行）；
-- 回滚：代码回退 + `alembic downgrade -1`（确认迁移可逆）；数据损坏时按 BACKUP_RESTORE.md 从最近备份包原子恢复。
+- 回滚：代码回退 + `alembic downgrade -1`（先确认迁移可逆）；数据损坏时，按[灾备手册](docs/BACKUP_RESTORE.md)停写并恢复配套的数据库和媒体，不要在线覆盖 SQLite。
 
 ## 验证状态
 
@@ -294,7 +284,7 @@ npm run lint
 npm run build
 ```
 
-当前结果（2026-12-01 复审后）：
+上一轮全量验收基线（以下版本与数量为当时记录，不代表当前迁移 head）：
 
 - Alembic 迁移执行到 head（`0007_paper_question_snapshots`），空库升级实测通过；
 - 后端测试全量通过：`pytest` 101 项测试 100% 通过（0 失败），覆盖全链路业务端到端 (`test_e2e_full_cycle.py`) 与灾备运维演练 (`test_r6_operations_and_backup.py`)；
