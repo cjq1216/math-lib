@@ -218,7 +218,7 @@ export default function ClassDetailPage() {
       )}
 
       {/* 名单区 */}
-      <ClassRosterCard classId={cls.id} />
+      <ClassRosterCard classId={cls.id} headTeacherId={cls.head_teacher_id ?? null} onClassChange={setCls} />
 
       {/* 排行 */}
       {ranking.length > 0 && (

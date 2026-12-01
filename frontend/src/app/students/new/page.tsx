@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
+import { StudentClassField } from "@/components/StudentClassField";
+import { useIsAdmin } from "@/components/useIsAdmin";
 import {
   Button,
   Card,
@@ -15,7 +17,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { http } from "@/lib/api";
-import type { ClassItem, StudentCreatePayload } from "@/lib/types";
+import type { StudentCreatePayload } from "@/lib/types";
 
 export default function NewStudentPage() {
   return <NewStudentForm />;
@@ -24,6 +26,7 @@ export default function NewStudentPage() {
 function NewStudentForm() {
   const router = useRouter();
   const { show, node } = useToast();
+  const isAdmin = useIsAdmin();
 
   const [studentNo, setStudentNo] = React.useState("");
   const [name, setName] = React.useState("");
@@ -35,20 +38,13 @@ function NewStudentForm() {
   const [notes, setNotes] = React.useState("");
   const [classId, setClassId] = React.useState<string>("");
 
-  const [classes, setClasses] = React.useState<ClassItem[]>([]);
   const [saving, setSaving] = React.useState(false);
-
-  React.useEffect(() => {
-    http
-      .get<ClassItem[]>("/api/v1/classes/?is_active=true&limit=100")
-      .then((d) => setClasses(Array.isArray(d) ? d : []))
-      .catch(() => {});
-  }, []);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!studentNo.trim()) return show("学号必填", "error");
     if (!name.trim()) return show("姓名必填", "error");
+    if (!isAdmin && !classId) return show("请选择要加入的班级", "error");
     const payload: StudentCreatePayload = {
       student_no: studentNo.trim(),
       name: name.trim(),
@@ -126,17 +122,7 @@ function NewStudentForm() {
                   onChange={(e) => setEnrollmentYear(e.target.value)}
                 />
               </div>
-              <div>
-                <Label htmlFor="stu-class">加入班级（可选）</Label>
-                <Select id="stu-class" value={classId} onChange={(e) => setClassId(e.target.value)}>
-                  <option value="">暂不加入</option>
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.grade} 年级 · {c.name}（{c.semester}册）
-                    </option>
-                  ))}
-                </Select>
-              </div>
+              <StudentClassField id="stu-class" value={classId} onChange={setClassId} required={!isAdmin} />
               <div>
                 <Label htmlFor="stu-phone">联系电话（可选）</Label>
                 <Input
@@ -168,7 +154,7 @@ function NewStudentForm() {
           <Button type="button" variant="outline" onClick={() => router.push("/students")}>
             取消
           </Button>
-          <Button type="submit" disabled={saving}>
+          <Button type="submit" disabled={saving || (!isAdmin && !classId)}>
             {saving ? "创建中..." : "创建"}
           </Button>
         </div>

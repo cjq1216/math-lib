@@ -19,19 +19,22 @@ import {
 } from "@/components/ui";
 import { useIsAdmin } from "./useIsAdmin";
 import type {
+  ClassItem,
   ClassTeacher,
+  CurrentUser,
   StudentItem,
 } from "@/lib/types";
 
 interface Props {
   classId: number;
+  headTeacherId: number | null;
+  onClassChange: (updated: ClassItem) => void;
 }
 
 /**
- * 班级详情页的可复用卡：教师名单 + 学生名单 + 班主任切换。
- * 仅 admin 可见 / 可操作班主任与教师名单；教师 / admin 都能增删学生。
+ * 展示师生名单；管理员可以设置任课教师与班主任。
  */
-export function ClassRosterCard({ classId }: Props) {
+export function ClassRosterCard({ classId, headTeacherId, onClassChange }: Props) {
   const isAdmin = useIsAdmin();
   const { show, node } = useToast();
 
@@ -42,12 +45,16 @@ export function ClassRosterCard({ classId }: Props) {
 
   // head_teacher 编辑
   const [editingHead, setEditingHead] = React.useState(false);
-  const [headTeacherId, setHeadTeacherId] = React.useState<string>("");
+  const [headTeacherDraft, setHeadTeacherDraft] = React.useState("");
+  const [savingHead, setSavingHead] = React.useState(false);
 
   // teacher 编辑（全集替换）
   const [editingTeachers, setEditingTeachers] = React.useState(false);
   const [teacherPickIds, setTeacherPickIds] = React.useState<string[]>([]);
-  const [availableTeachers, setAvailableTeachers] = React.useState<{ id: number; real_name: string; username: string }[]>([]);
+  const [availableTeachers, setAvailableTeachers] = React.useState<ClassTeacher[] | null>(null);
+  const [teacherOptionsError, setTeacherOptionsError] = React.useState(false);
+  const [teacherOptionsAttempt, setTeacherOptionsAttempt] = React.useState(0);
+  const headTeacher = teachers.find((teacher) => teacher.id === headTeacherId);
 
   const load = React.useCallback(() => {
     setLoading(true);
@@ -68,16 +75,17 @@ export function ClassRosterCard({ classId }: Props) {
     load();
   }, [load]);
 
-  // admin 切换班主任时加载可选教师
   React.useEffect(() => {
     if (!isAdmin) return;
-    http
-      .get<{ id: number; real_name: string; username: string }[]>(
-        `/api/v1/users/?limit=100`,
-      )
-      .then((d) => setAvailableTeachers(Array.isArray(d) ? d : []))
-      .catch(() => {});
-  }, [isAdmin]);
+    let active = true;
+    setTeacherOptionsError(false);
+    http.get<CurrentUser[]>("/api/v1/users/?limit=100")
+      .then((users) => {
+        if (active) setAvailableTeachers(users.filter((user) => user.is_active && (user.role === "teacher" || user.role === "admin")));
+      })
+      .catch(() => { if (active) setTeacherOptionsError(true); });
+    return () => { active = false; };
+  }, [isAdmin, teacherOptionsAttempt]);
 
   async function removeStudent(studentId: number, name: string) {
     if (!confirm(`确定将「${name}」移出本班？`)) return;
@@ -91,15 +99,19 @@ export function ClassRosterCard({ classId }: Props) {
   }
 
   async function saveHeadTeacher() {
+    setSavingHead(true);
     try {
-      await http.patch(`/api/v1/classes/${classId}`, {
-        head_teacher_id: headTeacherId ? Number(headTeacherId) : null,
+      const updated = await http.patch<ClassItem>(`/api/v1/classes/${classId}`, {
+        head_teacher_id: headTeacherDraft ? Number(headTeacherDraft) : null,
       });
+      onClassChange(updated);
       show("班主任已更新", "success");
       setEditingHead(false);
       load();
     } catch (e) {
       show(e instanceof Error ? e.message : "更新失败", "error");
+    } finally {
+      setSavingHead(false);
     }
   }
 
@@ -129,13 +141,20 @@ export function ClassRosterCard({ classId }: Props) {
 
   return (
     <div className="space-y-4">
+      {error && <div role="alert"><ErrorBox message={error} /></div>}
+      {teacherOptionsError && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-destructive">无法加载可选教师。</p>
+          <Button type="button" size="sm" variant="outline" onClick={() => setTeacherOptionsAttempt((attempt) => attempt + 1)}>重试</Button>
+        </div>
+      )}
       {/* 教师名单 */}
       <Card>
         <CardHeader>
           <div className="flex items-center justify-between">
             <CardTitle>任课教师（{teachers.length}）</CardTitle>
             {isAdmin && !editingTeachers && (
-              <Button size="sm" variant="outline" onClick={openTeacherEditor}>
+              <Button size="sm" variant="outline" disabled={loading || !!error || !availableTeachers} onClick={openTeacherEditor}>
                 管理教师
               </Button>
             )}
@@ -150,7 +169,7 @@ export function ClassRosterCard({ classId }: Props) {
                 勾选要保留的教师（空 = 仅保留班主任）。提交后整组替换。
               </p>
               <div className="grid max-h-64 gap-2 overflow-y-auto md:grid-cols-2">
-                {availableTeachers.map((t) => (
+                {availableTeachers?.map((t) => (
                   <label
                     key={t.id}
                     className="flex items-center gap-2 rounded border border-border px-3 py-2 text-sm"
@@ -245,39 +264,35 @@ export function ClassRosterCard({ classId }: Props) {
             <CardTitle>班主任</CardTitle>
           </CardHeader>
           <CardContent>
-            <ErrorBox message={error} />
-            {editingHead ? (
+            {loading ? <Loading text="正在读取班主任…" /> : editingHead ? (
               <div className="space-y-3">
-                <Label>选择教师</Label>
-                <Select value={headTeacherId} onChange={(e) => setHeadTeacherId(e.target.value)}>
+                <Label htmlFor="head-teacher">选择教师</Label>
+                <Select id="head-teacher" value={headTeacherDraft} disabled={savingHead} onChange={(e) => setHeadTeacherDraft(e.target.value)}>
                   <option value="">不指定</option>
-                  {availableTeachers.map((t) => (
+                  {headTeacherId !== null && !availableTeachers?.some((teacher) => teacher.id === headTeacherId) && (
+                    <option value={headTeacherId} disabled>{headTeacher?.real_name ?? `教师 #${headTeacherId}`}（不可重新选用）</option>
+                  )}
+                  {availableTeachers?.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.real_name}（@{t.username}）
                     </option>
                   ))}
                 </Select>
                 <div className="flex gap-2">
-                  <Button size="sm" onClick={saveHeadTeacher}>保存</Button>
-                  <Button size="sm" variant="outline" onClick={() => setEditingHead(false)}>取消</Button>
+                  <Button size="sm" disabled={savingHead || headTeacherDraft === String(headTeacherId ?? "")} onClick={saveHeadTeacher}>
+                    {savingHead ? "保存中…" : "保存"}
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={savingHead} onClick={() => setEditingHead(false)}>取消</Button>
                 </div>
               </div>
             ) : (
               <div className="flex items-center justify-between">
                 <span className="text-sm">
-                  {(() => {
-                    const head = teachers.find((t) =>
-                      // 后端没有直接返回 head_teacher_id，需要从 /classes/{id} 拿；为简单起见，仅以「教师列表」中的首个为标识。
-                      teachers.length > 0 ? t.real_name : null,
-                    );
-                    return head ? `${head.real_name}（${head.username}）` : "未指定";
-                  })()}
+                  {headTeacher ? `${headTeacher.real_name}（@${headTeacher.username}）` : headTeacherId === null ? "未指定" : `教师 #${headTeacherId}`}
                 </span>
-                <Button size="sm" variant="outline" onClick={() => {
+                <Button size="sm" variant="outline" disabled={!availableTeachers || !!error} onClick={() => {
+                  setHeadTeacherDraft(String(headTeacherId ?? ""));
                   setEditingHead(true);
-                  // 用 teachers 第一项预填（如果有）；空值也可以
-                  const first = availableTeachers.find((t) => teachers.some((x) => x.id === t.id));
-                  setHeadTeacherId(first ? String(first.id) : "");
                 }}>更改</Button>
               </div>
             )}

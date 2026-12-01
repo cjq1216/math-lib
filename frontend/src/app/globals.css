@@ -5,17 +5,17 @@
 @layer base {
   :root {
     --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
-    --border: 214.3 31.8% 91.4%;
-    --primary: 222.2 47.4% 11.2%;
-    --primary-foreground: 210 40% 98%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
-    --destructive: 0 84.2% 60.2%;
+    --foreground: 216 35% 15%;
+    --border: 214 24% 87%;
+    --primary: 174 74% 25%;
+    --primary-foreground: 0 0% 100%;
+    --muted: 210 31% 95%;
+    --muted-foreground: 215 19% 39%;
+    --accent: 170 45% 92%;
+    --accent-foreground: 174 77% 21%;
+    --destructive: 0 72% 42%;
     --destructive-foreground: 210 40% 98%;
-    --radius: 0.5rem;
+    --radius: 0.75rem;
   }
 
   .dark {
@@ -36,4 +36,14 @@
 @layer base {
   * { @apply border-border; }
   body { @apply bg-background text-foreground; }
+  :is(a, button):focus-visible { @apply outline outline-2 outline-offset-2 outline-primary; }
+}
+
+@layer components {
+  .work-action {
+    @apply inline-flex min-h-10 items-center justify-center rounded-md border border-border bg-background px-4 py-2 text-sm font-semibold transition-colors hover:bg-accent;
+  }
+  .work-action-primary {
+    @apply border-primary bg-primary text-primary-foreground hover:bg-accent-foreground;
+  }
 }

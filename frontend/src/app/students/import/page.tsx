@@ -1,6 +1,8 @@
 "use client";
 
 import * as React from "react";
+import { StudentClassField } from "@/components/StudentClassField";
+import { useIsAdmin } from "@/components/useIsAdmin";
 import {
   Button,
   Card,
@@ -12,22 +14,24 @@ import {
   Loading,
   useToast,
 } from "@/components/ui";
-import { http } from "@/lib/api";
+import { http, qs } from "@/lib/api";
 import type { ImportSummary } from "@/lib/types";
 
 export default function StudentImportPage() {
   const { show, node } = useToast();
+  const isAdmin = useIsAdmin();
+  const [classId, setClassId] = React.useState("");
   const [file, setFile] = React.useState<File | null>(null);
   const [uploading, setUploading] = React.useState(false);
   const [result, setResult] = React.useState<ImportSummary | null>(null);
   const [error, setError] = React.useState("");
 
   async function upload() {
-    if (!file) return;
+    if (!file || (!isAdmin && !classId)) return;
     setUploading(true);
     setError("");
     try {
-      const r = await http.upload<ImportSummary>("/api/v1/students/import", file);
+      const r = await http.upload<ImportSummary>(`/api/v1/students/import${qs({ class_id: classId })}`, file);
       setResult(r);
       show(`导入完成：新增 ${r.created}，更新 ${r.updated}，错误 ${r.errors.length}`, r.errors.length ? "error" : "success");
     } catch (e) {
@@ -48,7 +52,7 @@ export default function StudentImportPage() {
           <CardContent className="space-y-4">
             <p className="text-sm text-muted-foreground">
               下载模板，按列填写后上传。表头至少需包含：学号 / 姓名 / 年级。
-              本页导入不会自动加入任何班级，导入后可到班级详情页把学生加入。
+              {isAdmin ? "可选择一个班级，把导入的学生同时加入该班。" : "请选择一个任教班级，导入后学生会出现在该班名单中。"}
             </p>
             <div>
               <Button
@@ -58,12 +62,14 @@ export default function StudentImportPage() {
                 下载学生模板
               </Button>
             </div>
+            <StudentClassField id="import-class" value={classId} onChange={setClassId} required={!isAdmin} disabled={uploading} />
             <div className="space-y-2">
               <Label htmlFor="xlsx">选择 .xlsx 文件</Label>
               <input
                 id="xlsx"
                 type="file"
-                accept=".xlsx,.xls"
+                accept=".xlsx"
+                disabled={uploading}
                 className="w-full text-sm"
                 onChange={(e) => {
                   const f = e.target.files?.[0] ?? null;
@@ -75,7 +81,7 @@ export default function StudentImportPage() {
               {file && <p className="text-xs text-muted-foreground">已选择：{file.name}</p>}
             </div>
             <div className="flex gap-2">
-              <Button onClick={upload} disabled={!file || uploading}>
+              <Button onClick={upload} disabled={!file || uploading || (!isAdmin && !classId)}>
                 {uploading ? "上传中..." : "上传"}
               </Button>
               {result && (

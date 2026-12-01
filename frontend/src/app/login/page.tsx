@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { Button, ErrorBox, Input, Label } from "@/components/ui";
 import { useAuth } from "@/components/AuthProvider";
 
 export default function LoginPage() {
@@ -11,7 +11,6 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const router = useRouter();
   const { user, login, register, needsBootstrapSignup } = useAuth();
 
   const isRegister = needsBootstrapSignup && user === null;
@@ -31,10 +30,6 @@ export default function LoginPage() {
       } else {
         await login(username, password);
       }
-      const requested = new URLSearchParams(window.location.search).get("next");
-      const destination =
-        requested?.startsWith("/") && !requested.startsWith("//") ? requested : "/";
-      router.replace(destination);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "操作失败";
       setError(message);
@@ -44,67 +39,82 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="min-h-screen flex items-center justify-center p-4">
-      <form onSubmit={handleSubmit} className="w-full max-w-sm space-y-4">
-        <h1 className="text-2xl font-bold text-center">
-          {isRegister ? "注册首个管理员" : "登录"}
-        </h1>
-        <input
-          type="text"
-          placeholder="用户名"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          className="w-full px-3 py-2 border rounded"
-          required
-        />
-        <input
-          type="password"
-          placeholder="密码（至少 8 个字符）"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          minLength={8}
-          className="w-full px-3 py-2 border rounded"
-          required
-        />
-        {isRegister && (
-          <>
-            <input
-              type="text"
-              placeholder="姓名"
-              value={realName}
-              onChange={(e) => setRealName(e.target.value)}
-              className="w-full px-3 py-2 border rounded"
+    <main className="grid min-h-screen place-items-center bg-gradient-to-br from-teal-50 via-muted to-white p-4 sm:p-8">
+      <div className="w-full max-w-md rounded-2xl border border-border bg-background px-5 py-7 shadow-sm sm:px-8 sm:py-9">
+        <div className="mb-6">
+          <div className="flex items-center gap-3 text-sm font-semibold text-primary">
+            <span aria-hidden="true" className="grid h-9 w-9 place-items-center rounded-md bg-primary text-lg text-primary-foreground">∑</span>
+            数学教研工作台
+          </div>
+          <h1 className="mt-5 text-2xl font-bold">{isRegister ? "创建首个管理员账号" : "登录工作台"}</h1>
+          <p className="mt-1 text-sm leading-6 text-muted-foreground">
+            {isRegister ? "首次使用需要创建管理员账号。后续账号由管理员在用户管理中创建。" : "使用机构分配的账号登录。"}
+          </p>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <Label htmlFor="login-username">用户名</Label>
+            <Input
+              id="login-username"
+              name="username"
+              autoComplete="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              minLength={isRegister ? 3 : undefined}
+              maxLength={64}
               required
             />
-            <input
-              type="email"
-              placeholder="邮箱（可选）"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="w-full px-3 py-2 border rounded"
+          </div>
+          <div>
+            <Label htmlFor="login-password">密码</Label>
+            <Input
+              id="login-password"
+              name="password"
+              type="password"
+              autoComplete={isRegister ? "new-password" : "current-password"}
+              aria-describedby={isRegister ? "password-hint" : undefined}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              minLength={isRegister ? 8 : undefined}
+              required
             />
-          </>
-        )}
-        {error && <div className="text-red-500 text-sm">{error}</div>}
-        <button
-          type="submit"
-          disabled={loading}
-          className="w-full py-2 bg-primary text-primary-foreground rounded disabled:opacity-50"
-        >
-          {loading
-            ? isRegister
-              ? "注册中..."
-              : "登录中..."
-            : isRegister
-              ? "创建管理员账号"
-              : "登录"}
-        </button>
-        <p className="text-xs text-muted-foreground text-center">
-          {isRegister
-            ? "首管理员只允许注册一次；后续用户请由管理员在「用户管理」中创建。"
-            : "如忘记管理员账号，请联系系统运维重置数据库。"}
-        </p>
-      </form>
+            {isRegister && <p id="password-hint" className="mt-1 text-xs text-muted-foreground">至少 8 个字符。</p>}
+          </div>
+          {isRegister && (
+            <>
+              <div>
+                <Label htmlFor="login-name">姓名</Label>
+                <Input
+                  id="login-name"
+                  name="real_name"
+                  autoComplete="name"
+                  value={realName}
+                  onChange={(e) => setRealName(e.target.value)}
+                  maxLength={64}
+                  required
+                />
+              </div>
+              <div>
+                <Label htmlFor="login-email">邮箱（可选）</Label>
+                <Input
+                  id="login-email"
+                  name="email"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
+              </div>
+            </>
+          )}
+          {error && <div role="alert"><ErrorBox message={error} /></div>}
+          <Button type="submit" size="lg" disabled={loading} className="w-full">
+            {loading ? "正在提交…" : isRegister ? "创建管理员账号" : "登录"}
+          </Button>
+          {!isRegister && <p className="text-center text-xs text-muted-foreground">无法登录？请联系系统管理员。</p>}
+        </form>
+      </div>
     </main>
   );
 }
