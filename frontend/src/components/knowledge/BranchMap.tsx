@@ -9,14 +9,15 @@ const palette = ["#08786b", "#3b61b6", "#9250ac", "#b45319", "#087589", "#b64568
 const symbols = ["ℤ", "√x", "△", "ƒ", "π", "∿"];
 const pageSize = 10;
 
-function layout(width: number, nodes: KnowledgePoint[], overview: boolean) {
+function layout(width: number, availableHeight: number, nodes: KnowledgePoint[], overview: boolean) {
   const mobile = width < 690;
   const rows = Math.ceil(nodes.length / 2);
-  const height = mobile ? 187 + rows * 105 : Math.max(436, 122 + rows * 103);
+  const minHeight = mobile ? 187 + rows * 105 : Math.max(436, 122 + rows * (width >= 1250 ? 116 : 103));
+  const height = Math.max(minHeight, availableHeight);
   const cx = width / 2;
   const cy = mobile ? 84 : height / 2;
-  const card = mobile ? (width - 50) / 2 : Math.min(264, width * 0.295);
-  const gap = mobile ? 105 : Math.min(146, (height - 120) / Math.max(1, rows - 1));
+  const card = mobile ? (width - 50) / 2 : Math.min(width * 0.295, Math.max(264, width * 0.21), 400);
+  const gap = mobile ? 105 : Math.min(height / 3, (height - 140) / Math.max(1, rows - 1));
   const branches = nodes.map((point, index) => {
     const side = index % 2 ? 1 : -1;
     const row = Math.floor(index / 2);
@@ -26,12 +27,13 @@ function layout(width: number, nodes: KnowledgePoint[], overview: boolean) {
     const x = mobile ? cx + side * (card / 2 + 14) : cx + side * spread;
     const y = mobile ? 202 + row * gap : cy + offset;
     const end = x - side * card / 2;
+    const bend = Math.max(135, Math.abs(end - cx) * 0.5);
     const curve = mobile ? `M${cx} ${cy} V${y - 12} Q${cx} ${y} ${end} ${y}`
-      : `M${cx} ${cy} C${cx + side * 135} ${cy} ${end - side * 95} ${y} ${end} ${y}`;
+      : `M${cx} ${cy} C${cx + side * bend} ${cy} ${end - side * bend * 0.7} ${y} ${end} ${y}`;
     const color = palette[overview && point.grade ? point.grade - 7 : index % palette.length];
     return { point, x, y, end, curve, color, side };
   });
-  return { height, mobile, cx, cy, card, branches };
+  return { minHeight, height, mobile, cx, cy, card, branches };
 }
 
 interface Props {
@@ -44,18 +46,21 @@ interface Props {
 }
 
 export function BranchMap({ center, selected, nodes, catalog, path, navigate }: Props) {
-  const viewport = React.useRef<HTMLDivElement>(null);
   const drag = React.useRef<{ dx: number; dy: number } | null>(null);
-  const [width, setWidth] = React.useState(0);
+  const [{ width, height: availableHeight }, setSize] = React.useState({ width: 0, height: 0 });
   const { area, view, setView, pinching } = useMapGestures(nodes, path, navigate);
   const [page, setPage] = React.useState(0);
   const [hover, setHover] = React.useState<number>();
   const [moving, setMoving] = React.useState(false);
   React.useEffect(() => {
-    const observer = new ResizeObserver(([entry]) => { setWidth(entry.contentRect.width); setView(origin); });
-    observer.observe(viewport.current!);
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      setSize({ width, height });
+      setView(origin);
+    });
+    observer.observe(area.current!);
     return () => observer.disconnect();
-  }, [setView]);
+  }, [area, setView]);
   React.useLayoutEffect(() => {
     setPage(0);
     setHover(undefined);
@@ -65,8 +70,8 @@ export function BranchMap({ center, selected, nodes, catalog, path, navigate }: 
     const index = nodes.findIndex((node) => node.id === selected);
     if (index >= 0) { setPage(Math.floor(index / pageSize)); setView(origin); }
   }, [selected, nodes, setView]);
-  const drawing = React.useMemo(() => layout(width, nodes.slice(page * pageSize, (page + 1) * pageSize), !center), [width, nodes, page, center]);
-  const { height, mobile, cx: x, cy: y, card, branches } = drawing;
+  const drawing = React.useMemo(() => layout(width, availableHeight, nodes.slice(page * pageSize, (page + 1) * pageSize), !center), [width, availableHeight, nodes, page, center]);
+  const { minHeight, height, mobile, cx: x, cy: y, card, branches } = drawing;
   const count = center ? catalog.byId.get(center.id)!.leaves : catalog.leaves;
   const focus = hover ?? selected;
 
@@ -77,8 +82,8 @@ export function BranchMap({ center, selected, nodes, catalog, path, navigate }: 
     });
   }
 
-  return <div className={styles.canvas} ref={viewport}>
-    <div ref={area} className="relative overflow-hidden" style={{ height, touchAction: view.zoom === 1 ? "pan-y" : "none", cursor: moving ? "grabbing" : "grab" }}
+  return <div className={styles.canvas}>
+    <div ref={area} className={cx(styles.plot, "relative overflow-hidden")} style={{ "--min-height": `${minHeight}px`, touchAction: view.zoom === 1 ? "pan-y" : "none", cursor: moving ? "grabbing" : "grab" } as React.CSSProperties}
       role="group" aria-label="知识关系画布，方向键平移，加减键缩放，0 键复位" tabIndex={0}
       onKeyDown={(e) => {
         if (e.key === "+" || e.key === "=") zoom(0.2);

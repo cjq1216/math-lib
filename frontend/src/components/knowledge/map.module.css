@@ -58,10 +58,10 @@
 }
 .tip { display: none; }
 @container (width >= 1010px) {
-  .explorer { grid-template-columns: 320px minmax(0, 1fr); }
+  .explorer { grid-template-columns: clamp(320px, 22cqw, 460px) minmax(0, 1fr); }
   .locator {
     --fan-height: 44px;
-    --caption-width: 98px;
+    --caption-width: clamp(98px, 7cqw, 155px);
     border: 0;
     border-right: 1px solid #dae6e5;
     padding: 24px 12px;
@@ -80,6 +80,10 @@
   background: radial-gradient(circle, #b8cfd580 .9px, transparent 1px) 0 0 / 20px 20px,
     radial-gradient(ellipse at 50% 48%, #d6f5eeaa, transparent 57%),
     linear-gradient(125deg, #f5fafc, #fbfcff 64%, #eff5ff);
+}
+.plot { height: var(--min-height); }
+@container (width >= 1000px) {
+  .plot { height: max(var(--min-height), min(44cqw, 100dvh - 26rem, 900px)); }
 }
 .hub {
   position: absolute;
@@ -147,6 +151,14 @@
 .tools button { min-height: 40px; min-width: 40px; padding: 0 12px; font-weight: 600; }
 .tools button:hover { color: #08786b; }
 .tools button:disabled { opacity: 0.4; }
+@container (width >= 1250px) {
+  .hub { width: 200px; height: 200px; }
+  .hub strong { font-size: 22px; }
+  .branch { min-height: 96px; gap: 16px; padding: 12px 20px; }
+  .branch strong { font-size: 16px; line-height: 22px; }
+  .symbol { width: 48px; height: 48px; font-size: 22px; }
+  .hub span, .branch strong + span { font-size: 14px; line-height: 18px; }
+}
 @container (width < 690px) {
   .hub { width: 184px; height: 106px; border-radius: 30px; gap: 4px; }
   .branch { min-height: 84px; padding: 9px; text-align: center; }

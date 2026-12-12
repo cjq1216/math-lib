@@ -51,6 +51,9 @@
 }
 
 @layer components {
+  .workspace-frame {
+    @apply mx-auto w-full max-w-[150rem];
+  }
   .work-action {
     @apply inline-flex min-h-10 items-center justify-center rounded-lg border border-border bg-background px-4 py-2 text-sm font-semibold transition-colors hover:bg-accent;
   }

@@ -54,7 +54,7 @@ function Navigation({ pathname, isAdmin, onNavigate }: NavigationProps & { onNav
                 onClick={onNavigate}
                 aria-current={current ? "page" : active ? "location" : undefined}
                 className={cx(
-                  "group flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors lg:mb-0.5",
+                  "group flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors lg:mb-0.5 2xl:min-h-12 2xl:gap-3 2xl:text-base",
                   active ? "bg-teal-50 font-semibold text-teal-800" : "font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900",
                 )}
               >
@@ -163,7 +163,7 @@ function TeacherShell({ children, pathname }: { children: React.ReactNode; pathn
         跳转到主要内容
       </a>
       <header className="sticky top-0 z-40 border-b border-border bg-white">
-        <div className="mx-auto flex h-16 w-full max-w-[1600px] items-center gap-2 px-3 sm:gap-4 sm:px-5">
+        <div className="workspace-frame flex h-16 items-center gap-2 px-3 sm:gap-4 sm:px-5 2xl:px-7">
           <Link href="/" className="flex shrink-0 items-center gap-2.5 rounded-lg text-base font-bold tracking-tight">
             <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-teal-700 text-white">
               <WorkspaceIcon name="brand" className="h-6 w-6" />
@@ -182,11 +182,11 @@ function TeacherShell({ children, pathname }: { children: React.ReactNode; pathn
           </div>
         </div>
       </header>
-      <div className="mx-auto flex max-w-[1600px]">
-        <aside className="sticky top-16 hidden h-[calc(100dvh-4rem)] w-48 shrink-0 overflow-auto self-start border-r border-border bg-white px-3 py-5 lg:block xl:w-52">
+      <div className="workspace-frame flex">
+        <aside className="sticky top-16 hidden h-[calc(100dvh-4rem-1px)] w-48 shrink-0 overflow-auto self-start border-r border-border bg-white px-3 py-5 lg:block xl:w-[clamp(13rem,12vw,17rem)] 2xl:px-4 2xl:py-7">
           <Navigation pathname={pathname} isAdmin={isAdmin} />
         </aside>
-        <main id="main-content" tabIndex={-1} className="mx-auto min-w-0 max-w-7xl flex-1 px-4 py-5 sm:px-6 sm:py-7 xl:px-8">
+        <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 px-4 py-5 sm:px-6 sm:py-7 xl:px-8 2xl:p-[clamp(2rem,2vw,3rem)]">
           {children}
         </main>
       </div>
