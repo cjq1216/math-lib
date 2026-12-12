@@ -217,6 +217,42 @@ exam.your-institution.com {
 
 ---
 
+### 本机共享入口
+
+适用于 Linux、Docker Engine 25+ 和 Compose 2.24.4+。`local-gateway` 单独管理 Nginx，在 IPv4 和 IPv6 回环地址的 80 端口按域名分发。题库只有前端加入共享网络，后端和数据留在项目内部。Next.js 保留 `/api/v1/` 和 `/static/` 的同源代理。
+
+首次使用时在项目根目录执行。已有网关时只安装 `math.localhost.conf`，保留已有站点和入口配置。
+
+```bash
+GATEWAY="$HOME/.config/docker-gateway"
+docker network inspect local-gateway >/dev/null 2>&1 || docker network create local-gateway
+install -d "$GATEWAY/conf.d"
+test -e "$GATEWAY/compose.yaml" || install -m 644 deploy/gateway/compose.yaml "$GATEWAY/compose.yaml"
+test -e "$GATEWAY/conf.d/00-default.conf" || install -m 644 deploy/gateway/conf.d/00-default.conf "$GATEWAY/conf.d/"
+install -m 644 deploy/gateway/conf.d/math.localhost.conf "$GATEWAY/conf.d/"
+docker compose -f "$GATEWAY/compose.yaml" up -d --wait
+docker compose -f "$GATEWAY/compose.yaml" exec -T nginx nginx -t && docker compose -f "$GATEWAY/compose.yaml" exec -T nginx nginx -s reload
+```
+
+`backend/.env` 中的 `JWT_SECRET_KEY` 须为随机密钥。下面的命令只创建缺失的文件。已有根目录 `.env` 时合并 `COMPOSE_FILE`、`LOCAL_UID`、`LOCAL_GID`，确保容器用户能写入 `backend/data`。已有管理员或会话时须保留原密钥。
+
+```bash
+mkdir -p backend/data
+(umask 077
+test -e backend/.env || printf 'JWT_SECRET_KEY=%s\n' "$(openssl rand -hex 48)" > backend/.env
+test -e .env || printf 'COMPOSE_FILE=docker-compose.yml:compose.gateway.yaml\nLOCAL_UID=%s\nLOCAL_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+)
+docker compose up -d --build --wait
+docker compose ps
+curl --noproxy '*' -fsS http://math.localhost/api/v1/auth/bootstrap-status
+```
+
+打开 `http://math.localhost/` 注册首位管理员。`http://math.localhost/learn` 免登录浏览。回环地址只供本机使用，跨设备分享需另配可达的站点和 HTTPS。日常更新仅需在题库目录执行 `docker compose up -d --build --wait`。停止题库可用 `docker compose down`，其他站点和网关继续运行。
+
+新项目将其入口容器加入外部网络 `local-gateway`，设置唯一别名，在 `$GATEWAY/conf.d/` 增加对应的 `.conf`。参考 `math.localhost.conf` 替换 `server_name` 和上游别名、端口。使用上面的 `nginx -t` 和 `nginx -s reload` 命令检查并加载配置。容器重建后由 Docker DNS 更新上游地址。
+
+---
+
 ## 6. 生产安全基线自检清单
 
 - [ ] **密钥安全**：已将 `JWT_SECRET_KEY` 替换为至少 32 位的随机安全字符串；

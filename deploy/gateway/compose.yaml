@@ -1,0 +1,23 @@
+name: local-gateway
+services:
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:80:80"
+      - "[::1]:80:80"
+    volumes:
+      - ./conf.d:/etc/nginx/conf.d:ro
+    networks:
+      - gateway
+    healthcheck:
+      test: ["CMD", "nginx", "-t", "-q"]
+      interval: 30s
+      start_period: 5s
+      timeout: 5s
+      retries: 3
+
+networks:
+  gateway:
+    name: local-gateway
+    external: true

@@ -18,10 +18,10 @@ import {
   useToast,
 } from "@/components/ui";
 import { MathText } from "@/components/MathText";
+import { KnowledgePicker } from "@/components/KnowledgePicker";
 import {
   DIFFICULTY_LABEL,
   QUESTION_TYPE_LABEL,
-  type KnowledgePoint,
   type LlmTaskStatus,
   type QuestionAnswer,
   type QuestionDetail,
@@ -42,15 +42,6 @@ interface KpPick {
   path: string;
 }
 
-/** 把知识点树拍平成带路径的列表 */
-function flattenKps(nodes: KnowledgePoint[], prefix = "", out: KpPick[] = []): KpPick[] {
-  for (const n of nodes) {
-    const path = prefix ? `${prefix} / ${n.name}` : n.name;
-    out.push({ id: n.id, name: n.name.trim(), code: n.code, path });
-    if (n.children?.length) flattenKps(n.children, path, out);
-  }
-  return out;
-}
 
 type KnowledgeLink = NonNullable<QuestionDetail["knowledge_points"]>[number];
 
@@ -234,7 +225,6 @@ export function QuestionEditor({ initial }: Props) {
 
   // 知识点
   const [kpList, setKpList] = React.useState<KpPick[]>([]);
-  const [kpKeyword, setKpKeyword] = React.useState("");
   const [selectedKps, setSelectedKps] = React.useState<KnowledgeLink[]>(initial?.knowledge_points ?? []);
   const primaryKp = selectedKps.find((kp) => kp.is_primary)?.kp_id;
 
@@ -258,18 +248,6 @@ export function QuestionEditor({ initial }: Props) {
 
   React.useEffect(() => () => tagOperation.current?.abort(), []);
 
-  // 加载知识点树
-  React.useEffect(() => {
-    http
-      .get<KnowledgePoint[]>("/api/v1/knowledge/tree")
-      .then((tree) => setKpList(flattenKps(tree)))
-      .catch(() => show("知识点加载失败，请确认已导入知识点", "error"));
-  }, [show]);
-
-  const filteredKps = React.useMemo(() => {
-    const kw = kpKeyword.trim();
-    return kw ? kpList.filter((k) => k.path.includes(kw)) : kpList;
-  }, [kpList, kpKeyword]);
 
   const needOptions = qtype === "choice_single" || qtype === "choice_multi";
 
@@ -1059,55 +1037,22 @@ export function QuestionEditor({ initial }: Props) {
             <CardTitle>知识点关联</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            <Input
-              value={kpKeyword}
-              onChange={(e) => setKpKeyword(e.target.value)}
-              placeholder="搜索知识点"
-            />
-            <div className="max-h-80 space-y-1 overflow-y-auto rounded-md border border-border p-2">
-              {filteredKps.length === 0 && (
-                <p className="p-2 text-sm text-muted-foreground">未找到知识点，请先到「知识点」页导入</p>
-              )}
-              {filteredKps.map((k) => {
-                const checked = selectedKps.some((kp) => kp.kp_id === k.id);
-                return (
-                  <div key={k.id} className="flex items-center gap-2 rounded px-1 py-1 hover:bg-accent/50">
-                    <label className="flex flex-1 cursor-pointer items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        className="h-4 w-4 cursor-pointer"
-                        checked={checked}
-                        disabled={applying}
-                        onChange={(e) => {
-                          const add = e.target.checked;
-                          setSelectedKps((current) => add ? [...current, { kp_id: k.id, ...NEW_KNOWLEDGE_LINK }]
-                            : current.filter((kp) => kp.kp_id !== k.id));
-                        }}
-                      />
-                      {k.path}
-                    </label>
-                    {checked && (
-                      <button
-                        className={
-                          "rounded px-1.5 py-0.5 text-xs " +
-                          (primaryKp === k.id ? "bg-blue-600 text-white" : "bg-muted")
-                        }
-                        onClick={() => setSelectedKps((current) => current.map((kp) => ({
-                          ...kp, is_primary: kp.kp_id === k.id && !kp.is_primary,
-                        })))}
-                        disabled={applying}
-                        title="设为主知识点"
-                      >
-                        主
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="text-xs text-muted-foreground">
-              已选 {selectedKps.length} 个{primaryKp ? " · 已设主知识点" : " · 未设主知识点"}
-            </div>
+            <fieldset disabled={applying} className="min-w-0">
+              <KnowledgePicker
+                onLoaded={setKpList}
+                groups={[{ label: "已关联", ids: selectedKps.map((kp) => kp.kp_id) }]}
+                onChange={([ids]) => setSelectedKps((current) => ids.map((id) =>
+                  current.find((kp) => kp.kp_id === id) ?? { kp_id: id, ...NEW_KNOWLEDGE_LINK },
+                ))}
+                renderSelectedAction={(id, path) => (
+                  <button type="button" className={primaryKp === id ? "font-semibold text-primary" : "text-muted-foreground"}
+                    aria-label={`将${path}设为主知识点`} aria-pressed={primaryKp === id}
+                    onClick={() => setSelectedKps((current) => current.map((kp) => ({
+                      ...kp, is_primary: kp.kp_id === id && !kp.is_primary,
+                    })))}>{primaryKp === id ? "主知识点" : "设为主"}</button>
+                )}
+              />
+            </fieldset>
           </CardContent>
         </Card>
 

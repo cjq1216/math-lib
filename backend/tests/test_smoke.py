@@ -28,6 +28,23 @@ def test_migrations_upgrade_empty_database(tmp_path: Path) -> None:
     migrated_engine = create_engine(database_url)
     try:
         tables = set(inspect(migrated_engine).get_table_names())
+        with migrated_engine.connect() as conn:
+            points = {row.id: row for row in conn.execute(text("SELECT * FROM knowledge_points"))}
+            assert {p.name for p in points.values() if p.parent_id is None} == {
+                f"{grade}年级{term}册" for grade in "七八九" for term in "上下"
+            }
+            sections = {p.parent_id for p in points.values()}
+            leaves = [p for p in points.values() if p.id not in sections]
+            assert {"绝对值的几何意义", "代入消元法", "边角边（SAS）", "方差的意义与计算",
+                    "圆周角定理及证明", "仰角与俯角"} <= {p.name for p in leaves}
+            for leaf in leaves:
+                section = points[leaf.parent_id]
+                chapter = points[section.parent_id]
+                book = points[chapter.parent_id]
+                assert book.parent_id is None and book.name == f"{'七八九'[leaf.grade - 7]}年级{leaf.semester}册"
+                assert leaf.section == section.name and leaf.chapter == chapter.name
+                assert all(p.is_active and p.subject == 'math' for p in (book, chapter, section, leaf))
+            assert not conn.execute(text("PRAGMA foreign_key_check")).all()
     finally:
         migrated_engine.dispose()
 
@@ -40,6 +57,35 @@ def test_migrations_upgrade_empty_database(tmp_path: Path) -> None:
         "homework",
         "background_tasks",
     } <= tables
+
+
+def test_curriculum_upgrade_preserves_school_data(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'school.db'}"
+    config = Config(str(BACKEND_ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
+    config.set_main_option("sqlalchemy.url", url)
+    previous = "0008_import_embedding_tasks"
+    command.upgrade(config, previous)
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO knowledge_points (id,code,name,grade,semester,is_active) VALUES "
+            "(81,'LOCAL','校本专题',8,'下',1), (82,'CN-M7A','校本七上',7,'上',1), "
+            "(83,'CN-M7B-01','已停用专题',7,'下',0)"
+        ))
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        before = dict(conn.execute(text("SELECT code,id FROM knowledge_points")).all())
+        assert before['LOCAL'] == 81 and before['CN-M7A'] == 82
+        assert conn.scalar(text("SELECT name FROM knowledge_points WHERE id=82")) == '校本七上'
+        assert conn.scalar(text("SELECT parent_id FROM knowledge_points WHERE code='CN-M7A-01'")) == 82
+        assert conn.scalar(text("SELECT is_active FROM knowledge_points WHERE id=83")) == 0
+        assert 'CN-M7B-01-01' not in before
+    command.downgrade(config, previous)
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert dict(conn.execute(text("SELECT code,id FROM knowledge_points")).all()) == before
+    engine.dispose()
 
 
 def test_auth_migration_backfills_head_teacher(tmp_path: Path) -> None:

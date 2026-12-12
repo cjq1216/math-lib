@@ -1,581 +1,227 @@
 "use client";
 
 import * as React from "react";
-import { http } from "@/lib/api";
-import {
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-  Input,
-  Label,
-  Loading,
-  Select,
-  Textarea,
-  useToast,
-} from "@/components/ui";
+import { useSearchParams } from "next/navigation";
+import Link from "next/link";
+import { indexTree } from "@/lib/knowledge";
+import { Badge, Button, Card, ErrorBox, Input, Loading, Select, cx, useToast } from "@/components/ui";
+import { api, http } from "@/lib/api";
 import type { KnowledgePoint } from "@/lib/types";
+import { CatalogDialog, type Action } from "./CatalogDialog";
+
+const grades = ["全部年级", "七年级", "八年级", "九年级"];
 
 export default function KnowledgePage() {
-  const { show, node } = useToast();
-  const [tree, setTree] = React.useState<KnowledgePoint[]>([]);
-  const [flat, setFlat] = React.useState<KnowledgePoint[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [selected, setSelected] = React.useState<KnowledgePoint | null>(null);
-  const [selectedGrade, setSelectedGrade] = React.useState<number | null>(null);
-
-  // 新建表单
-  const [form, setForm] = React.useState({
-    code: "",
-    name: "",
-    grade: 7,
-    semester: "",
-    chapter: "",
-    section: "",
-    parent_id: "" as string,
-    display_order: 0,
-  });
-
-  // 编辑表单
-  const [editForm, setEditForm] = React.useState<{
-    name: string;
-    code: string;
-    grade: number;
-    semester: string;
-    chapter: string;
-    section: string;
-    parent_id: string;
-    display_order: number;
-  } | null>(null);
-  const [migrationTargetId, setMigrationTargetId] = React.useState<string>("");
-  const [deleting, setDeleting] = React.useState(false);
-
-  const [importText, setImportText] = React.useState("");
-  const [importing, setImporting] = React.useState(false);
-
-  const reload = React.useCallback(() => {
-    setLoading(true);
-    const treeParams = selectedGrade ? `?grade=${selectedGrade}` : "";
-    Promise.all([
-      http.get<KnowledgePoint[]>(`/api/v1/knowledge/tree${treeParams}`),
-      http.get<KnowledgePoint[]>("/api/v1/knowledge/?include_inactive=true"),
-    ])
-      .then(([t, f]) => {
-        setTree(t);
-        setFlat(f);
-        if (selected) {
-          const fresh = f.find((k) => k.id === selected.id);
-          if (fresh) setSelected(fresh);
-        }
-      })
-      .catch((e) => show(e.message, "error"))
-      .finally(() => setLoading(false));
-  }, [show, selectedGrade, selected]);
-
-  React.useEffect(reload, [reload]);
-
-  // 当选择节点变化时，填充编辑表单
-  React.useEffect(() => {
-    if (selected) {
-      setEditForm({
-        name: selected.name,
-        code: selected.code || "",
-        grade: selected.grade || 7,
-        semester: selected.semester || "",
-        chapter: selected.chapter || "",
-        section: selected.section || "",
-        parent_id: selected.parent_id ? String(selected.parent_id) : "",
-        display_order: selected.display_order || 0,
-      });
-      setMigrationTargetId("");
-    } else {
-      setEditForm(null);
-    }
-  }, [selected]);
-
-  async function create() {
-    if (!form.code.trim() || !form.name.trim()) return show("编码和名称必填", "error");
-    try {
-      await http.post("/api/v1/knowledge/", {
-        code: form.code.trim(),
-        name: form.name.trim(),
-        grade: Number(form.grade),
-        semester: form.semester || null,
-        chapter: form.chapter || null,
-        section: form.section || null,
-        parent_id: form.parent_id ? Number(form.parent_id) : null,
-        display_order: Number(form.display_order) || 0,
-      });
-      show("已创建知识点", "success");
-      setForm({
-        code: "",
-        name: "",
-        grade: form.grade,
-        semester: "",
-        chapter: "",
-        section: "",
-        parent_id: "",
-        display_order: 0,
-      });
-      reload();
-    } catch (e) {
-      show(e instanceof Error ? e.message : "创建失败", "error");
-    }
-  }
-
-  async function saveEdit() {
-    if (!selected || !editForm) return;
-    try {
-      await http.patch(`/api/v1/knowledge/${selected.id}`, {
-        name: editForm.name.trim(),
-        code: editForm.code.trim(),
-        grade: Number(editForm.grade),
-        semester: editForm.semester || null,
-        chapter: editForm.chapter || null,
-        section: editForm.section || null,
-        parent_id: editForm.parent_id ? Number(editForm.parent_id) : null,
-        display_order: Number(editForm.display_order) || 0,
-      });
-      show("知识点更新成功", "success");
-      reload();
-    } catch (e) {
-      show(e instanceof Error ? e.message : "更新失败", "error");
-    }
-  }
-
-  async function deleteKp() {
-    if (!selected) return;
-    setDeleting(true);
-    try {
-      const url = migrationTargetId
-        ? `/api/v1/knowledge/${selected.id}?target_kp_id=${migrationTargetId}`
-        : `/api/v1/knowledge/${selected.id}`;
-      await http.del(url);
-      show(migrationTargetId ? "知识点已迁移关联并删除" : "知识点已软删", "success");
-      setSelected(null);
-      reload();
-    } catch (e) {
-      show(e instanceof Error ? e.message : "删除失败", "error");
-    } finally {
-      setDeleting(false);
-    }
-  }
-
-  async function restoreKp() {
-    if (!selected) return;
-    try {
-      await http.post(`/api/v1/knowledge/${selected.id}/restore`);
-      show("知识点已恢复", "success");
-      reload();
-    } catch (e) {
-      show(e instanceof Error ? e.message : "恢复失败", "error");
-    }
-  }
-
-  async function exportJson() {
-    try {
-      const data = await http.get<unknown[]>("/api/v1/knowledge/export");
-      const jsonStr = JSON.stringify(data, null, 2);
-      const blob = new Blob([jsonStr], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `knowledge_points_${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      show("知识点体系导出成功", "success");
-    } catch (e) {
-      show(e instanceof Error ? e.message : "导出失败", "error");
-    }
-  }
-
-  async function doImport() {
-    let items: Record<string, unknown>[];
-    try {
-      const parsed = JSON.parse(importText);
-      items = Array.isArray(parsed) ? parsed : [parsed];
-    } catch {
-      return show("JSON 解析失败，请检查格式", "error");
-    }
-    if (items.length === 0) return show("没有可导入的数据", "error");
-
-    setImporting(true);
-    try {
-      const formatted = items.map((it) => ({
-        code: String(it.code),
-        name: String(it.name),
-        grade: it.grade ? Number(it.grade) : null,
-        semester: it.semester ? String(it.semester) : null,
-        chapter: it.chapter ? String(it.chapter) : null,
-        section: it.section ? String(it.section) : null,
-        parent_code: it.parent_code ? String(it.parent_code) : null,
-        parent_id: it.parent_id ? Number(it.parent_id) : null,
-        display_order: it.display_order ? Number(it.display_order) : 0,
-      }));
-      const res = await http.post<{ count: number }>("/api/v1/knowledge/import", { items: formatted });
-      show(`成功导入 ${res.count} 个知识点，自动建立层级关联`, "success");
-      setImportText("");
-      reload();
-    } catch (e) {
-      show(e instanceof Error ? e.message : "导入失败", "error");
-    } finally {
-      setImporting(false);
-    }
-  }
-
-  // 可供选择的父节点（排除自身，避免前端直接选择自身）
-  const candidateParents = flat.filter((k) => k.is_active && (!selected || k.id !== selected.id));
-
-  return (
-    <div className="grid gap-6 lg:grid-cols-[1fr_420px]">
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-bold">知识点管理</h1>
-            <div className="flex rounded-md border border-border bg-muted/40 p-0.5 text-xs">
-              <button
-                className={`rounded px-2.5 py-1 ${selectedGrade === null ? "bg-background font-medium shadow-sm" : "hover:text-foreground text-muted-foreground"}`}
-                onClick={() => setSelectedGrade(null)}
-              >
-                全部年级
-              </button>
-              {[7, 8, 9].map((g) => (
-                <button
-                  key={g}
-                  className={`rounded px-2.5 py-1 ${selectedGrade === g ? "bg-background font-medium shadow-sm" : "hover:text-foreground text-muted-foreground"}`}
-                  onClick={() => setSelectedGrade(g)}
-                >
-                  {g} 年级
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={exportJson}>
-              导出 JSON
-            </Button>
-            <Button variant="outline" size="sm" onClick={reload}>
-              刷新
-            </Button>
-          </div>
-        </div>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              知识点树结构（共 {flat.filter((k) => k.is_active).length} 个活跃节点）
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            {loading ? (
-              <Loading />
-            ) : tree.length === 0 ? (
-              <div className="py-8 text-center">
-                <p className="mb-3 text-sm text-muted-foreground">
-                  当前筛选条件下无知识点。知识点体系是组卷与学情分析的地基，建议先录入或批量导入。
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-1">
-                {tree.map((n) => (
-                  <KpNode key={n.id} node={n} depth={0} selected={selected} onSelect={setSelected} />
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* 右侧面板：选中节点操作、新建与导入 */}
-      <div className="space-y-4">
-        {selected && editForm ? (
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between pb-3">
-              <div className="flex items-center gap-2">
-                <CardTitle>编辑知识点 #{selected.id}</CardTitle>
-                <Badge tone={selected.is_active ? "success" : "danger"}>
-                  {selected.is_active ? "正常" : "已停用"}
-                </Badge>
-              </div>
-              <Button variant="ghost" size="sm" onClick={() => setSelected(null)}>
-                关闭
-              </Button>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label>编码</Label>
-                  <Input
-                    value={editForm.code}
-                    onChange={(e) => setEditForm({ ...editForm, code: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <Label>名称</Label>
-                  <Input
-                    value={editForm.name}
-                    onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label>年级</Label>
-                  <Select
-                    value={editForm.grade}
-                    onChange={(e) => setEditForm({ ...editForm, grade: Number(e.target.value) })}
-                  >
-                    {[7, 8, 9].map((g) => (
-                      <option key={g} value={g}>
-                        {g} 年级
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div>
-                  <Label>学期</Label>
-                  <Select
-                    value={editForm.semester}
-                    onChange={(e) => setEditForm({ ...editForm, semester: e.target.value })}
-                  >
-                    <option value="">未指定</option>
-                    <option value="上">上册</option>
-                    <option value="下">下册</option>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label>章</Label>
-                  <Input
-                    placeholder="如：第一章"
-                    value={editForm.chapter}
-                    onChange={(e) => setEditForm({ ...editForm, chapter: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <Label>排序权重</Label>
-                  <Input
-                    type="number"
-                    value={editForm.display_order}
-                    onChange={(e) => setEditForm({ ...editForm, display_order: Number(e.target.value) || 0 })}
-                  />
-                </div>
-              </div>
-
-              <div>
-                <Label>父知识点（留空为顶级）</Label>
-                <Select
-                  value={editForm.parent_id}
-                  onChange={(e) => setEditForm({ ...editForm, parent_id: e.target.value })}
-                >
-                  <option value="">（顶级）</option>
-                  {candidateParents.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.code ? `[${k.code}] ` : ""}{k.name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-
-              <div className="flex gap-2 pt-2">
-                <Button className="flex-1" onClick={saveEdit}>
-                  保存修改
-                </Button>
-                {!selected.is_active && (
-                  <Button variant="outline" onClick={restoreKp}>
-                    恢复节点
-                  </Button>
-                )}
-              </div>
-
-              {/* 删除与迁移保护区块 */}
-              {selected.is_active && (
-                <div className="rounded-md border border-red-200 bg-red-50/50 p-3 text-xs dark:border-red-900/50 dark:bg-red-950/20">
-                  <div className="font-medium text-red-800 dark:text-red-400">删除保护与引用迁移</div>
-                  <p className="mt-1 text-muted-foreground">
-                    若该知识点仍被题目使用，直接删除将被拒绝。您可在下方指定目标知识点将关联迁移后再软删：
-                  </p>
-                  <div className="mt-2 space-y-2">
-                    <Select
-                      value={migrationTargetId}
-                      onChange={(e) => setMigrationTargetId(e.target.value)}
-                    >
-                      <option value="">不迁移（若被题目引用将直接报错拦截）</option>
-                      {candidateParents.map((k) => (
-                        <option key={k.id} value={k.id}>
-                          迁移题目至: {k.name} ({k.code})
-                        </option>
-                      ))}
-                    </Select>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="w-full text-red-600 hover:bg-red-100 hover:text-red-700"
-                      disabled={deleting}
-                      onClick={deleteKp}
-                    >
-                      {deleting ? "处理中..." : migrationTargetId ? "迁移题目关联并软删" : "确认软删知识点"}
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        ) : (
-          <Card>
-            <CardHeader>
-              <CardTitle>新增知识点</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label>编码</Label>
-                  <Input
-                    value={form.code}
-                    onChange={(e) => setForm({ ...form, code: e.target.value })}
-                    placeholder="G7-S1-01"
-                  />
-                </div>
-                <div>
-                  <Label>名称</Label>
-                  <Input
-                    value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder="有理数运算"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label>年级</Label>
-                  <Select
-                    value={form.grade}
-                    onChange={(e) => setForm({ ...form, grade: Number(e.target.value) })}
-                  >
-                    {[7, 8, 9].map((g) => (
-                      <option key={g} value={g}>
-                        {g} 年级
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div>
-                  <Label>学期</Label>
-                  <Select
-                    value={form.semester}
-                    onChange={(e) => setForm({ ...form, semester: e.target.value })}
-                  >
-                    <option value="">未指定</option>
-                    <option value="上">上册</option>
-                    <option value="下">下册</option>
-                  </Select>
-                </div>
-              </div>
-              <div>
-                <Label>父知识点（留空为顶级）</Label>
-                <Select
-                  value={form.parent_id}
-                  onChange={(e) => setForm({ ...form, parent_id: e.target.value })}
-                >
-                  <option value="">（顶级）</option>
-                  {candidateParents.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.code ? `[${k.code}] ` : ""}{k.name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <Button className="w-full" onClick={create}>
-                创建知识点
-              </Button>
-            </CardContent>
-          </Card>
-        )}
-
-        <Card>
-          <CardHeader>
-            <CardTitle>批量导入（JSON）</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <p className="text-xs text-muted-foreground">
-              格式：<code>{'[{"code":"G7-S1-01","name":"有理数","grade":7,"parent_code":"G7-S1"}]'}</code>
-              <br />
-              支持 <code>parent_code</code> 跨环境自动建立父子层级，一次请求全量校验入库。
-            </p>
-            <Textarea
-              className="min-h-[140px] font-mono text-xs"
-              value={importText}
-              onChange={(e) => setImportText(e.target.value)}
-              placeholder='[{"code":"G7-S1","name":"有理数","grade":7}]'
-            />
-            <Button
-              className="w-full"
-              onClick={doImport}
-              disabled={importing || !importText.trim()}
-            >
-              {importing ? "导入中..." : "开始批量导入"}
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-
-      {node}
-    </div>
-  );
+  return <React.Suspense fallback={<Loading />}><Catalog /></React.Suspense>;
 }
 
-function KpNode({
-  node,
-  depth,
-  selected,
-  onSelect,
-}: {
-  node: KnowledgePoint;
-  depth: number;
-  selected: KnowledgePoint | null;
-  onSelect: (k: KnowledgePoint) => void;
-}) {
-  const [open, setOpen] = React.useState(depth < 1);
-  const hasChildren = Boolean(node.children?.length);
-  const active = selected?.id === node.id;
+function Catalog() {
+  const params = useSearchParams();
+  const grade = [7, 8, 9].includes(Number(params.get("grade"))) ? Number(params.get("grade")) : 0;
+  const initialId = Number(params.get("node"));
+  const [tree, setTree] = React.useState<KnowledgePoint[]>([]);
+  const [keyword, setKeyword] = React.useState("");
+  const [term, setTerm] = React.useState("");
+  const [inactive, setInactive] = React.useState(false);
+  const [selected, setSelected] = React.useState<number | undefined>(initialId || undefined);
+  const [expanded, setExpanded] = React.useState<Set<number>>(new Set());
+  const [action, setAction] = React.useState<Action>();
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState("");
+  const [version, setVersion] = React.useState(0);
+  const { show, node } = useToast();
+  const detail = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    const request = new AbortController();
+    setLoading(true);
+    setError("");
+    api<KnowledgePoint[]>("/api/v1/knowledge/tree?include_inactive=true", { signal: request.signal })
+      .then((data) => {
+        if (request.signal.aborted) return;
+        setTree(data);
+        if (!version) setExpanded(new Set(data.map((root) => root.id)));
+      })
+      .catch((e) => { if (!request.signal.aborted) setError(e.message); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
+  }, [version]);
+
+  const { entries: rows, byId } = React.useMemo(() => indexTree(tree), [tree]);
+  React.useEffect(() => {
+    if (initialId) setSelected(initialId);
+  }, [initialId]);
+  React.useEffect(() => {
+    if (!selected) return;
+    const target = byId.get(selected);
+    if (!target) return;
+    setExpanded((prev) => new Set([...prev, ...target.parents.map((p) => p.id)]));
+  }, [byId, selected]);
+  const query = keyword.trim().toLowerCase();
+  const matches = React.useMemo(() => rows.filter(({ point }) =>
+    (point.is_active === false) === inactive && (!grade || point.grade === grade) &&
+    (!term || point.semester === term) &&
+    (!query || point.name.toLowerCase().includes(query) || point.code?.toLowerCase().includes(query)),
+  ), [rows, grade, term, query, inactive]);
+  const visibleIds = React.useMemo(() => new Set(matches.map(({ point }) => point.id)), [matches]);
+  const current = matches.find(({ point }) => point.id === selected) ?? matches[0];
+  const point = current?.point;
+  const flat = inactive || !!query;
+  const children = point?.children?.filter((child) => child.is_active) ?? [];
+  // 深链接的目标行在祖先展开后才挂载。仅需滚动目录，不移动整页。
+  const reveal = React.useCallback((row: HTMLDivElement | null) => {
+    if (!row) return;
+    const container = row.parentElement!;
+    const offset = row.getBoundingClientRect().top - container.getBoundingClientRect().top;
+    if (offset < 0 || offset + row.offsetHeight > container.clientHeight) {
+      container.scrollTop += offset - container.clientHeight / 3;
+    }
+  }, []);
+
+  function chooseGrade(value: number) {
+    const url = new URL(window.location.href);
+    if (value) url.searchParams.set("grade", String(value));
+    else url.searchParams.delete("grade");
+    window.history.replaceState(null, "", url);
+  }
+
+  function locate(target: KnowledgePoint) {
+    const row = byId.get(target.id);
+    if (!row) return;
+    setKeyword("");
+    setInactive(!target.is_active);
+    if (grade && grade !== target.grade) chooseGrade(0);
+    if (term && term !== target.semester) setTerm("");
+    setExpanded((prev) => new Set([...prev, ...row.parents.map((p) => p.id)]));
+    setSelected(target.id);
+  }
 
   return (
-    <div>
-      <div
-        className={
-          "flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm transition hover:bg-accent/60 " +
-          (active ? "bg-accent font-medium text-accent-foreground" : "")
-        }
-        style={{ paddingLeft: depth * 16 + 8 }}
-        onClick={() => {
-          onSelect(node);
-          if (hasChildren) setOpen((v) => !v);
-        }}
-      >
-        <span className="w-4 text-xs text-muted-foreground">
-          {hasChildren ? (open ? "▾" : "▸") : "·"}
-        </span>
-        <span className="flex-1 truncate">{node.name}</span>
-        {node.code && (
-          <span className="font-mono text-xs text-muted-foreground">{node.code}</span>
-        )}
-        {!node.is_active && (
-          <span className="rounded bg-red-100 px-1 text-[10px] text-red-600 dark:bg-red-950 dark:text-red-400">
-            已停用
-          </span>
-        )}
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold">知识点管理</h1>
+          <p className="mt-1 text-sm text-muted-foreground">按册次浏览章节，选择具体考点维护题目标签。</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Link className="work-action" href="/knowledge/map">知识图谱</Link>
+          <Button variant="outline" onClick={() => http.download("/api/v1/knowledge/export", "数学知识点.json").catch((e) => show(e.message, "error"))}>导出 JSON</Button>
+          <Button variant="outline" onClick={() => setAction("import")}>批量导入</Button>
+          <Button onClick={() => setAction("create")}>新增知识点</Button>
+        </div>
       </div>
-      {open &&
-        node.children?.map((c) => (
-          <KpNode key={c.id} node={c} depth={depth + 1} selected={selected} onSelect={onSelect} />
-        ))}
+      {error && <ErrorBox message={error} />}
+      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(340px,1fr)]">
+        <Card className="min-w-0 overflow-hidden">
+          <div className="space-y-3 border-b p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex rounded-lg bg-muted p-1">
+                {grades.map((label, i) => {
+                  const value = i ? i + 6 : 0;
+                  return <button key={label} aria-pressed={grade === value} onClick={() => chooseGrade(value)}
+                    className={cx("rounded-md px-2 py-1.5 text-xs font-medium sm:px-3 sm:text-sm", grade === value ? "bg-background text-primary shadow-sm" : "text-muted-foreground hover:text-foreground")}>
+                    {label}
+                  </button>;
+                })}
+              </div>
+              <button className="text-sm text-primary hover:underline" aria-pressed={inactive} onClick={() => setInactive(!inactive)}>
+                {inactive ? "返回使用中" : `已停用 (${rows.filter(({ point }) => !point.is_active).length})`}
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <Input type="search" aria-label="搜索知识点" placeholder="搜索名称或编码" value={keyword} onChange={(e) => setKeyword(e.target.value)} />
+              <Select className="max-w-28" aria-label="册次" value={term} onChange={(e) => setTerm(e.target.value)}>
+                <option value="">全部册次</option><option value="上">上册</option><option value="下">下册</option>
+              </Select>
+            </div>
+          </div>
+          <div className="flex items-center justify-between bg-muted/40 px-4 py-2 text-xs text-muted-foreground">
+            <span role="status">{inactive ? "已停用" : query ? "检索结果" : "使用中"} · {matches.length} 个节点</span>
+            <div className="flex gap-4">
+              {!flat && <button className="hover:text-primary" onClick={() => setExpanded(expanded.size ? new Set() : new Set(visibleIds))}>{expanded.size ? "全部收起" : "全部展开"}</button>}
+              <button className="hover:text-primary" disabled={loading} onClick={() => setVersion(version + 1)}>刷新</button>
+            </div>
+          </div>
+          <div className="max-h-[52vh] overflow-y-auto p-2 lg:max-h-[max(360px,calc(100vh-350px))]">
+            {loading ? <Loading /> : !matches.length ? (
+              <div className="py-12 text-center text-sm text-muted-foreground">
+                <p>{error ? "目录加载失败，请刷新重试" : inactive ? "当前筛选下没有停用的知识点" : "没有匹配的知识点"}</p>
+                {(query || grade || term) ? <Button variant="ghost" onClick={() => { setKeyword(""); chooseGrade(0); setTerm(""); }}>清空筛选</Button> : null}
+              </div>
+            ) : matches.map(({ point: item, parents }) => {
+              const path = flat ? [] : parents.filter((parent) => visibleIds.has(parent.id));
+              if (path.some((parent) => !expanded.has(parent.id))) return null;
+              const branch = !flat && item.children?.some((child) => visibleIds.has(child.id));
+              const open = expanded.has(item.id);
+              const active = item.id === point.id;
+              return (
+                <div key={item.id} ref={active ? reveal : undefined} style={{ paddingLeft: path.length * 16 }}
+                  className={cx("flex items-center rounded-lg text-sm hover:bg-muted/60", active && "bg-accent text-primary", !path.length && !flat && "font-semibold")}>
+                  {branch ? <button className="size-9 shrink-0 text-muted-foreground" aria-label={`${open ? "收起" : "展开"}${item.name}`} aria-expanded={open}
+                    onClick={() => {
+                      const next = new Set(expanded);
+                      if (open) next.delete(item.id); else next.add(item.id);
+                      setExpanded(next);
+                    }}>
+                    <svg viewBox="0 0 16 16" className={cx("mx-auto size-4", open && "rotate-90")} aria-hidden fill="none" stroke="currentColor" strokeWidth="1.6"><path d="m6 3 5 5-5 5" /></svg>
+                  </button> : !flat && <span className="mx-4 size-1 shrink-0 rounded-full bg-slate-300" />}
+                  <button aria-pressed={active} onClick={() => {
+                    setSelected(item.id);
+                    if (window.innerWidth < 1024) requestAnimationFrame(() => detail.current?.scrollIntoView({ block: "start" }));
+                  }} className={cx("flex min-w-0 flex-1 items-center justify-between gap-2 py-2.5 pr-3 text-left", flat && "pl-3")}>
+                    <span className="break-words">{item.name}{flat && <span className="mt-0.5 block text-xs text-muted-foreground">{parents.map((p) => p.name).join(" / ")}</span>}</span>
+                    <span className="hidden font-mono text-xs font-normal text-muted-foreground sm:block">{item.code}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+        {point && <div ref={detail} className="min-w-0 scroll-mt-32">
+          <Card key={point.id} className="workspace-enter overflow-hidden">
+            <div className="space-y-3 border-b p-5">
+              <div className="flex items-center justify-between gap-3"><Badge tone={point.is_active ? "success" : "danger"}>{point.is_active ? "使用中" : "已停用"}</Badge><code className="break-all text-xs text-muted-foreground">{point.code}</code></div>
+              <h2 className="break-words text-xl font-semibold">{point.name}</h2>
+              <nav aria-label="上级目录" className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                {current.parents.length ? current.parents.map((p) => <button key={p.id} className="hover:text-primary" onClick={() => locate(p)}>{p.name} /</button>) : "顶级目录"}
+              </nav>
+              {point.description && <p className="whitespace-pre-wrap break-words text-sm">{point.description}</p>}
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => setAction("edit")}>编辑</Button>
+                {point.is_active ? <>
+                  <Button size="sm" variant="outline" onClick={() => setAction("child")}>添加下级</Button>
+                  <Link className="self-center text-sm text-primary hover:underline" href={`/knowledge/map?node=${point.id}`}>图谱定位</Link>
+                  <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setAction("disable")}>停用</Button>
+                </> : <Button size="sm" variant="outline" onClick={() => setAction("restore")}>恢复</Button>}
+              </div>
+            </div>
+            <dl className="grid grid-cols-[5rem_1fr] gap-y-3 break-words p-5 text-sm">
+              <dt className="text-muted-foreground">所属册次</dt><dd>{point.grade ? grades[point.grade - 6] : "未分年级"}{point.semester && `${point.semester}册`}</dd>
+              <dt className="text-muted-foreground">章</dt><dd>{point.chapter || "—"}</dd>
+              <dt className="text-muted-foreground">节</dt><dd>{point.section || "—"}</dd>
+              <dt className="text-muted-foreground">建议难度</dt><dd>{point.difficulty_hint ? `${point.difficulty_hint} / 5` : "未设置"}</dd>
+            </dl>
+            {!!children.length && <div className="border-t p-5">
+              <h3 className="mb-2 text-sm font-semibold">下级目录 · {children.length}</h3>
+              {children.map((child) => <button key={child.id} className="flex w-full justify-between gap-2 rounded-md py-2 text-left text-sm text-muted-foreground hover:text-primary" onClick={() => locate(child)}>{child.name}<span aria-hidden>›</span></button>)}
+            </div>}
+          </Card>
+        </div>}
+      </div>
+      {action && <CatalogDialog action={action} point={point} rows={rows} grade={grade} term={term} close={() => setAction(undefined)}
+        saved={(message, id) => {
+          setAction(undefined);
+          show(message, "success");
+          if (action === "restore" || action === "create" || action === "child") setInactive(false);
+          if (action === "child") setExpanded(new Set([...expanded, point.id]));
+          if (id) {
+            setSelected(id);
+            setKeyword("");
+            if (action === "create" || action === "edit") { chooseGrade(0); setTerm(""); }
+          }
+          setVersion((v) => v + 1);
+        }} />}
+      {node}
     </div>
   );
 }

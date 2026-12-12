@@ -30,63 +30,9 @@ from app.schemas.knowledge import (
     KnowledgePointUpdate,
 )
 from app.services.audit_service import add_audit_event
+from app.services.knowledge_service import Branch, import_catalog, validate_move
 
 router = APIRouter()
-
-MAX_TREE_DEPTH = 6
-
-
-def _check_parent_validity(
-    session: Session,
-    parent_id: int | None,
-    current_id: int | None = None,
-    child_grade: int | None = None,
-) -> KnowledgePoint | None:
-    """校验父节点合法性、循环引用、最大深度与年级一致性。"""
-    if parent_id is None:
-        return None
-
-    if current_id is not None and parent_id == current_id:
-        raise HTTPException(status_code=422, detail="知识点不能以自身为父节点")
-
-    parent = session.get(KnowledgePoint, parent_id)
-    if parent is None or not parent.is_active:
-        raise HTTPException(status_code=422, detail="父知识点不存在或已停用")
-
-    # 循环引用与深度校验：沿父节点链向上遍历
-    visited_ids = {parent.id}
-    curr = parent
-    depth = 1
-
-    while curr.parent_id is not None:
-        if current_id is not None and curr.parent_id == current_id:
-            raise HTTPException(
-                status_code=422, detail="知识点存在循环引用：不能将自己的子孙节点设为父节点"
-            )
-        if curr.parent_id in visited_ids:
-            raise HTTPException(status_code=422, detail="知识点树中已存在环状引用")
-
-        visited_ids.add(curr.parent_id)
-        next_parent = session.get(KnowledgePoint, curr.parent_id)
-        if next_parent is None:
-            break
-        curr = next_parent
-        depth += 1
-        if depth > MAX_TREE_DEPTH:
-            raise HTTPException(
-                status_code=422,
-                detail=f"知识点树层级过深，最大允许深度为 {MAX_TREE_DEPTH} 层",
-            )
-
-    # 年级继承/一致性校验
-    if child_grade is not None and parent.grade is not None:
-        if child_grade != parent.grade:
-            raise HTTPException(
-                status_code=422,
-                detail=f"子知识点年级（{child_grade}年级）与父知识点年级（{parent.grade}年级）不一致",
-            )
-
-    return parent
 
 
 def _to_read_dict(kp: KnowledgePoint) -> dict:
@@ -191,12 +137,7 @@ def create_knowledge_point(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> IdResponse:
     """创建知识点，校验编码唯一性、父节点存在性、循环引用与层级。"""
-    _check_parent_validity(
-        session=session,
-        parent_id=payload.parent_id,
-        current_id=None,
-        child_grade=payload.grade,
-    )
+    validate_move(session, None, Branch(payload.parent_id, payload.grade, payload.subject, True))
     if (
         session.exec(
             select(KnowledgePoint.id).where(KnowledgePoint.code == payload.code)
@@ -237,16 +178,18 @@ def update_knowledge_point(
 
     updates = payload.model_dump(exclude_unset=True)
 
-    target_parent_id = updates.get("parent_id", knowledge_point.parent_id)
-    target_grade = updates.get("grade", knowledge_point.grade)
-
-    if "parent_id" in updates or "grade" in updates:
-        _check_parent_validity(
-            session=session,
-            parent_id=target_parent_id,
-            current_id=kp_id,
-            child_grade=target_grade,
-        )
+    if any(key in updates and updates[key] is None for key in ("code", "name", "subject", "display_order")):
+        raise HTTPException(422, "编码、名称、学科和排序不能为空")
+    if updates.get("is_active", knowledge_point.is_active) != knowledge_point.is_active:
+        raise HTTPException(422, "请通过停用或恢复操作变更知识点状态")
+    if any(key in updates and updates[key] != getattr(knowledge_point, key)
+           for key in ("parent_id", "grade", "subject")):
+        validate_move(session, kp_id, Branch(
+            updates.get("parent_id", knowledge_point.parent_id),
+            updates.get("grade", knowledge_point.grade),
+            updates.get("subject", knowledge_point.subject),
+            knowledge_point.is_active,
+        ))
 
     if "code" in updates:
         duplicate = session.exec(
@@ -412,57 +355,8 @@ def import_knowledge_points(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> CountResponse:
     """批量导入知识点体系，支持 parent_code 自动父子关联及循环检测。"""
-    imported_count = 0
-
-    # 第一遍：创建或更新节点基础属性（先存入数据库生成/匹配 ID）
-    code_to_kp: dict[str, KnowledgePoint] = {}
-    pending_parent_codes: dict[str, str] = {}
-
-    for item in payload.items:
-        existing = session.exec(
-            select(KnowledgePoint).where(KnowledgePoint.code == item.code)
-        ).first()
-
-        data = item.model_dump(exclude={"parent_code"})
-        if existing:
-            for k, v in data.items():
-                setattr(existing, k, v)
-            existing.is_active = True
-            existing.updated_at = utc_now()
-            session.add(existing)
-            kp_obj = existing
-        else:
-            kp_obj = KnowledgePoint(**data, is_active=True)
-            session.add(kp_obj)
-
-        session.flush()
-        code_to_kp[item.code] = kp_obj
-        imported_count += 1
-
-        if item.parent_code:
-            pending_parent_codes[item.code] = item.parent_code
-
-    # 第二遍：按 parent_code 回填 parent_id 并执行循环引用与深度校验
-    for child_code, p_code in pending_parent_codes.items():
-        child = code_to_kp.get(child_code)
-        if not child:
-            continue
-        parent = code_to_kp.get(p_code) or session.exec(
-            select(KnowledgePoint).where(KnowledgePoint.code == p_code)
-        ).first()
-        if not parent:
-            raise HTTPException(
-                status_code=422,
-                detail=f"导入失败：未找到 parent_code 为 '{p_code}' 的知识点",
-            )
-        _check_parent_validity(
-            session=session,
-            parent_id=parent.id,
-            current_id=child.id,
-            child_grade=child.grade,
-        )
-        child.parent_id = parent.id
-        session.add(child)
+    import_catalog(session, payload.items)
+    imported_count = len(payload.items)
 
     add_audit_event(
         session,

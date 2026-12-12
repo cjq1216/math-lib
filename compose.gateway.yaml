@@ -1,0 +1,29 @@
+# Overlay for Docker Compose v2.24+ and the shared local Nginx gateway.
+services:
+  backend:
+    ports: !reset []
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    environment:
+      APP_DEBUG: "false"
+      CORS_ORIGINS: '["http://math.localhost"]'
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5).read()"]
+      start_interval: 2s
+  frontend:
+    ports: !reset []
+    networks:
+      default: {}
+      gateway:
+        aliases: [math-bank-web]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/learn').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      start_period: 15s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  gateway:
+    name: local-gateway
+    external: true

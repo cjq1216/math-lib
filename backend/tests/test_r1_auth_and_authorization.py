@@ -66,6 +66,8 @@ def _login(client: TestClient, username: str) -> dict:
         "/api/v1/users/",
         "/api/v1/questions/",
         "/api/v1/knowledge/",
+        "/api/v1/knowledge/tree",
+        "/api/v1/knowledge/export",
         "/api/v1/media/",
         "/api/v1/papers/",
         "/api/v1/classes/",
@@ -79,6 +81,29 @@ def test_all_business_modules_require_authentication(client: TestClient, path: s
     response = client.get(path)
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_student_map_is_read_only_and_independent_of_school_data(client: TestClient) -> None:
+    headers = _auth_headers(_register_admin(client))
+    created = client.post("/api/v1/knowledge/", headers=headers, json={
+        "name": "教研组内部专题", "code": "CN-M7A", "description": "内部教学笔记",
+    })
+    assert created.status_code == 201
+    url = "/api/v1/public/knowledge/tree"
+    client.cookies.clear()
+    response = client.get(url, params={"include_inactive": True})
+    assert response.status_code == 200
+    assert "内部" not in response.text and "description" not in response.text
+    assert "set-cookie" not in response.headers
+    books = response.json()
+    assert books[0]["name"] == "七年级上册"
+    assert books[0]["children"][0]["children"][0]["children"][0]["name"] == "具有相反意义的量"
+    assert books[-1]["name"] == "九年级下册"
+    assert client.post(url, json={}).status_code == 405
+    assert client.patch(url, json={}).status_code == 405
+    assert client.delete(url).status_code == 405
+    assert client.post("/api/v1/knowledge/", json={"code": "A", "name": "A"}).status_code == 401
+    assert client.delete(f"/api/v1/knowledge/{created.json()['id']}").status_code == 401
 
 
 def test_auth_bootstrap_me_refresh_rotation_and_invalid_tokens(client: TestClient) -> None:

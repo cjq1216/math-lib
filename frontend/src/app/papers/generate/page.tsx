@@ -3,6 +3,7 @@
 import * as React from "react";
 import { useRouter } from "next/navigation";
 import { ApiError, http } from "@/lib/api";
+import { KnowledgePicker } from "@/components/KnowledgePicker";
 import {
   Badge,
   Button,
@@ -18,24 +19,8 @@ import { MathText } from "@/components/MathText";
 import {
   QUESTION_TYPE_LABEL,
   type ConstraintUnsatisfiableDetail,
-  type KnowledgePoint,
   type PaperConstraint,
 } from "@/lib/types";
-
-interface KpPick {
-  id: number;
-  name: string;
-  path: string;
-}
-
-function flattenKps(nodes: KnowledgePoint[], prefix = "", out: KpPick[] = []): KpPick[] {
-  for (const n of nodes) {
-    const path = prefix ? `${prefix} / ${n.name}` : n.name;
-    out.push({ id: n.id, name: n.name, path });
-    if (n.children?.length) flattenKps(n.children, path, out);
-  }
-  return out;
-}
 
 export default function GeneratePaperPage() {
   const router = useRouter();
@@ -72,10 +57,10 @@ export default function GeneratePaperPage() {
     "5": 5,
   });
 
-  const [kps, setKps] = React.useState<KpPick[]>([]);
-  const [requiredKps, setRequiredKps] = React.useState<number[]>([]);
-  const [forbiddenKps, setForbiddenKps] = React.useState<number[]>([]);
-  const [pickMode, setPickMode] = React.useState<"required" | "forbidden">("required");
+  const [knowledge, setKnowledge] = React.useState<{ required: number[]; forbidden: number[] }>({
+    required: [],
+    forbidden: [],
+  });
 
   const [generating, setGenerating] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -87,23 +72,8 @@ export default function GeneratePaperPage() {
   const [paperId, setPaperId] = React.useState<number | null>(null);
   const [paperTotalScore, setPaperTotalScore] = React.useState<number>(100);
 
-  React.useEffect(() => {
-    http
-      .get<KnowledgePoint[]>("/api/v1/knowledge/tree")
-      .then((tree) => setKps(flattenKps(tree)))
-      .catch(() => {});
-  }, []);
-
   const totalCount = Object.values(typeDist).reduce((a, b) => a + (Number(b) || 0), 0);
   const ratioSum = Object.values(diffRatio).reduce((a, b) => a + (Number(b) || 0), 0);
-
-  function toggleKp(id: number) {
-    if (pickMode === "required") {
-      setRequiredKps((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-    } else {
-      setForbiddenKps((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-    }
-  }
 
   async function generate() {
     setError("");
@@ -123,8 +93,8 @@ export default function GeneratePaperPage() {
           .filter(([, v]) => Number(v) > 0)
           .map(([k, v]) => [k, Number(v) / ratioSum]),
       ),
-      required_kps: requiredKps,
-      forbidden_kps: forbiddenKps,
+      required_kps: knowledge.required,
+      forbidden_kps: knowledge.forbidden,
       seed: seedInput.trim() ? Number(seedInput.trim()) : null,
       type_scores: useTypeScores ? typeScores : null,
     };
@@ -166,9 +136,9 @@ export default function GeneratePaperPage() {
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[450px_1fr]">
+    <div className="grid gap-6 xl:grid-cols-[minmax(0,27rem)_minmax(0,1fr)]">
       {/* 左侧约束配置面板 */}
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <h1 className="text-2xl font-bold">智能组卷</h1>
 
         <Card>
@@ -215,11 +185,8 @@ export default function GeneratePaperPage() {
 
         {/* 题型与分值策略 */}
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <div>
-              <CardTitle>题型配比（共 {totalCount} 题）</CardTitle>
-              <p className="text-xs text-muted-foreground">设置试卷中各类题型的数量与赋分模式</p>
-            </div>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>题型配比（共 {totalCount} 题）</CardTitle>
             <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
               <input
                 type="checkbox"
@@ -232,9 +199,9 @@ export default function GeneratePaperPage() {
           </CardHeader>
           <CardContent className="space-y-2 pt-2">
             {Object.entries(QUESTION_TYPE_LABEL).map(([v, l]) => (
-              <div key={v} className="flex items-center gap-2">
-                <span className="w-24 text-sm font-medium">{l}</span>
-                <div className="flex flex-1 items-center gap-2">
+              <div key={v} className="flex flex-wrap items-center gap-2">
+                <span className="w-16 text-sm font-medium sm:w-24">{l}</span>
+                <div className="flex flex-1 flex-wrap items-center gap-2">
                   <Input
                     type="number"
                     min={0}
@@ -298,46 +265,19 @@ export default function GeneratePaperPage() {
           </CardContent>
         </Card>
 
-        {/* 知识点必含 / 禁含约束 */}
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
+          <CardHeader>
             <CardTitle>知识点约束</CardTitle>
-            <div className="flex rounded-md border border-border bg-muted/40 p-0.5 text-xs">
-              <button
-                className={`rounded px-2 py-0.5 ${pickMode === "required" ? "bg-background font-medium shadow-sm" : ""}`}
-                onClick={() => setPickMode("required")}
-              >
-                必含 ({requiredKps.length})
-              </button>
-              <button
-                className={`rounded px-2 py-0.5 ${pickMode === "forbidden" ? "bg-background font-medium shadow-sm" : ""}`}
-                onClick={() => setPickMode("forbidden")}
-              >
-                禁含 ({forbiddenKps.length})
-              </button>
-            </div>
           </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="max-h-48 space-y-1 overflow-y-auto rounded-md border border-border p-2">
-              {kps.map((k) => {
-                const isReq = requiredKps.includes(k.id);
-                const isForb = forbiddenKps.includes(k.id);
-                return (
-                  <div
-                    key={k.id}
-                    className="flex cursor-pointer items-center justify-between rounded px-2 py-1 text-xs hover:bg-accent"
-                    onClick={() => toggleKp(k.id)}
-                  >
-                    <span>{k.path}</span>
-                    {isReq && <Badge tone="info">必含</Badge>}
-                    {isForb && <Badge tone="danger">禁含</Badge>}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="text-xs text-muted-foreground">
-              已选必含 {requiredKps.length} 个 · 禁含 {forbiddenKps.length} 个
-            </div>
+          <CardContent>
+            <KnowledgePicker
+              groups={[
+                { label: "必含", ids: knowledge.required },
+                { label: "排除", ids: knowledge.forbidden },
+              ]}
+              onChange={([required, forbidden]) => setKnowledge({ required, forbidden })}
+              description="选择必含或排除后添加知识点。约束应用于题目的直接关联。"
+            />
           </CardContent>
         </Card>
 
@@ -377,7 +317,7 @@ export default function GeneratePaperPage() {
       </div>
 
       {/* 右侧生成结果预览 */}
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-bold">生成结果预览</h2>
           {paperId && (
@@ -396,14 +336,14 @@ export default function GeneratePaperPage() {
         </div>
 
         {preview.length === 0 ? (
-          <Card className="p-12 text-center text-sm text-muted-foreground">
-            配置左侧约束条件后点击「开始智能组卷」，试卷结构与快照将在此展示，可直接导出 Word 与 Markdown 文档。
+          <Card className="p-8 text-center text-sm text-muted-foreground">
+            组卷完成后，可在此预览题目并导出试卷。
           </Card>
         ) : (
           <Card>
             <CardHeader className="border-b border-border pb-3">
-              <div className="flex items-center justify-between text-sm">
-                <span className="font-semibold">{title}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span className="min-w-0 break-words font-semibold">{title}</span>
                 <span className="text-muted-foreground">
                   共 {preview.length} 题 · 实际总分 {paperTotalScore} 分 · 时长 {duration} 分钟
                 </span>

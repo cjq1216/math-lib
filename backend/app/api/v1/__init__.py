@@ -11,6 +11,7 @@ from app.api.v1 import (
     llm,
     media,
     papers,
+    public,
     questions,
     students,
     system,
@@ -23,6 +24,7 @@ protected = [Depends(require_teacher_or_admin)]
 admin_only = [Depends(require_admin)]
 
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(
     users.router,
     prefix="/users",

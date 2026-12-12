@@ -309,6 +309,31 @@ def test_knowledge_tree_hierarchy_cycles_and_delete_protection(client: TestClien
     assert g8_tree[0]["children"][0]["code"] == "G8-SUB1"
 
 
+def test_catalog_import_resolves_foreign_ids_and_validates_final_graph(client: TestClient):
+    _, headers = _init_auth(client)
+    url = "/api/v1/knowledge/"
+    items = [
+        dict(code="B", name="分式方程", parent_code="A", parent_id=100001, grade=8),
+        dict(code="A", name="分式", grade=8),
+    ]
+    result = client.post(url + "import", headers=headers, json={"items": items})
+    assert result.status_code == 200, result.text
+    original = client.get(url + "export", headers=headers).json()
+    child, root = sorted(original, key=lambda p: p["code"], reverse=True)
+    assert child["parent_id"] == root["id"] and child["parent_code"] == "A"
+    assert client.patch(url + str(root['id']), headers=headers, json={"grade": 9}).status_code == 422
+    for invalid in (
+        [items[0], items[0]],
+        [dict(items[1], parent_code="B")],
+        [dict(items[1], parent_id=child['id'])],
+        [dict(items[1], grade=9)],
+        [dict(code="C", name="新建"), dict(items[0], parent_code="missing")],
+        [dict(code=str(i), name=str(i), parent_code=str(i - 1) if i else None) for i in range(7)],
+    ):
+        assert client.post(url + "import", headers=headers, json={"items": invalid}).status_code == 422
+        assert client.get(url + "export", headers=headers).json() == original
+
+
 def test_media_safety_validation_deduplication_and_lifecycle(client: TestClient):
     """测试媒体格式白名单、真实图片解码、孤儿文件清理与无引用物理删除。"""
     admin_h, teacher_h = _init_auth(client)

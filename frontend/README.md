@@ -56,7 +56,7 @@ frontend/
 | 题库列表 | `/questions` | 关键词、题型、难度、知识点筛选 |
 | 新建题目 | `/questions/new` | 题干、公式预览、选项、答案、知识点、小问 |
 | 编辑题目 | `/questions/[id]/edit` | 加载并编辑题目 |
-| 知识点 | `/knowledge` | 树展示、创建、JSON 导入 |
+| 知识点 | `/knowledge` | 按年级、册次、名称或编码查找，编辑、停用、恢复和 JSON 导入导出 |
 | 试卷列表 | `/papers` | 列出试卷 |
 | 智能组卷 | `/papers/generate` | 题型、难度和知识点约束 |
 | 试卷详情 | `/papers/[id]` | 预览、发布、导出入口 |

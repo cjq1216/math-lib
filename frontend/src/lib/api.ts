@@ -1,7 +1,7 @@
 /**
  * API 客户端：内存 access token、HttpOnly refresh cookie、统一 401 恢复。
  */
-import type { AuthResponse } from "./types";
+import type { AuthResponse, KnowledgePoint } from "./types";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE || "";
 const AUTH_ENDPOINTS = new Set([
@@ -41,6 +41,13 @@ async function parseError(response: Response): Promise<string> {
   if (typeof data?.detail === "string") return data.detail;
   if (data?.detail) return JSON.stringify(data.detail);
   return response.statusText || "请求失败";
+}
+
+/** 分享页与教师会话隔离，禁止携带凭据或触发刷新。 */
+export async function getStudentTree(signal: AbortSignal): Promise<KnowledgePoint[]> {
+  const response = await fetch(`${BASE}/api/v1/public/knowledge/tree`, { credentials: "omit", signal });
+  if (!response.ok) throw new ApiError(response.status, "课程目录暂时不可用，请稍后重试");
+  return response.json();
 }
 
 export async function refreshAccessToken(): Promise<string | null> {

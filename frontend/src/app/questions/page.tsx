@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { KnowledgePicker } from "@/components/KnowledgePicker";
 import { api, qs } from "@/lib/api";
 import {
   Badge,
@@ -18,7 +20,6 @@ import { MathText } from "@/components/MathText";
 import {
   DIFFICULTY_LABEL,
   QUESTION_TYPE_LABEL,
-  type KnowledgePoint,
   type Question,
 } from "@/lib/types";
 
@@ -26,27 +27,21 @@ const PAGE_SIZE = 20;
 const EMPTY_FILTERS = { keyword: "", qtype: "", difficulty: "", kpId: "", isVerified: "" };
 
 export default function QuestionsPage() {
+  return <React.Suspense fallback={<Loading />}><Questions /></React.Suspense>;
+}
+
+function Questions() {
+  const initialKp = useSearchParams().get("kp");
   const [items, setItems] = React.useState<Question[]>([]);
   const [total, setTotal] = React.useState(0);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
   const [page, setPage] = React.useState(1);
-  const [filters, setFilters] = React.useState(EMPTY_FILTERS);
+  const [filters, setFilters] = React.useState(() => ({ ...EMPTY_FILTERS, kpId: initialKp && /^\d+$/.test(initialKp) ? initialKp : "" }));
   const [revision, setRevision] = React.useState(0);
-  const [kps, setKps] = React.useState<KnowledgePoint[] | null>(null);
-  const [kpError, setKpError] = React.useState(false);
-  const [kpRevision, setKpRevision] = React.useState(0);
   const hasFilters = Object.values(filters).some(Boolean);
   const { keyword, qtype, difficulty, kpId, isVerified } = filters;
 
-  React.useEffect(() => {
-    const request = new AbortController();
-    setKpError(false);
-    api<KnowledgePoint[]>("/api/v1/knowledge/", { signal: request.signal })
-      .then((points) => { if (!request.signal.aborted) setKps(points); })
-      .catch(() => { if (!request.signal.aborted) setKpError(true); });
-    return () => request.abort();
-  }, [kpRevision]);
 
   React.useEffect(() => {
     const request = new AbortController();
@@ -123,7 +118,7 @@ export default function QuestionsPage() {
           <h2 className="text-base font-semibold">筛选题目</h2>
           {hasFilters && <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>清空筛选</Button>}
         </div>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <div className="col-span-2 min-w-0">
             <Label htmlFor="question-keyword">题干关键词</Label>
             <Input id="question-keyword" type="search" placeholder="搜索题干" value={keyword} onChange={(e) => changeFilter("keyword", e.target.value)} />
@@ -143,13 +138,6 @@ export default function QuestionsPage() {
             </Select>
           </div>
           <div className="min-w-0">
-            <Label htmlFor="question-knowledge">知识点</Label>
-            <Select id="question-knowledge" value={kpId} disabled={!kps} onChange={(e) => changeFilter("kpId", e.target.value)}>
-              <option value="">{kpError ? "加载失败" : kps ? "全部知识点" : "加载中…"}</option>
-              {kps?.map((point) => <option key={point.id} value={point.id}>{point.name}</option>)}
-            </Select>
-          </div>
-          <div className="min-w-0">
             <Label htmlFor="question-verified">校对状态</Label>
             <Select id="question-verified" value={isVerified} onChange={(e) => changeFilter("isVerified", e.target.value)}>
               <option value="">全部状态</option>
@@ -158,14 +146,10 @@ export default function QuestionsPage() {
             </Select>
           </div>
         </div>
-        {kpError && (
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <p role="alert" className="text-sm text-destructive">无法加载知识点，其他筛选仍可使用。</p>
-            <Button type="button" size="sm" variant="outline" onClick={() => setKpRevision((value) => value + 1)}>
-              重试加载知识点
-            </Button>
-          </div>
-        )}
+        <div className="mt-3">
+          <KnowledgePicker single collapsible groups={[{ label: "直接关联", ids: kpId ? [Number(kpId)] : [] }]}
+            onChange={([ids]) => changeFilter("kpId", ids.length ? String(ids[0]) : "")} />
+        </div>
       </Card>
 
       <section aria-labelledby="question-results">
