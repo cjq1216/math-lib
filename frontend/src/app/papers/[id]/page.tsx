@@ -6,6 +6,7 @@ import { useParams, useRouter } from "next/navigation";
 import { ApiError, http } from "@/lib/api";
 import { Badge, Button, Card, CardContent, ErrorBox, Input, Loading, useToast } from "@/components/ui";
 import { MathText } from "@/components/MathText";
+import { QuestionDiagram } from "@/components/QuestionDiagram";
 import type { PaperDetail, PaperQuestionItem } from "@/lib/types";
 
 export default function PaperDetailPage() {
@@ -289,6 +290,7 @@ export default function PaperDetailPage() {
 
               {/* 题干快照展示 */}
               <MathText className="text-sm leading-relaxed">{q.stem}</MathText>
+              {q.diagram && <QuestionDiagram src={q.diagram} />}
 
               {/* 选项快照展示 */}
               {q.options && Array.isArray(q.options) && q.options.length > 0 && (

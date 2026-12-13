@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import io
+from base64 import b64encode
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from itertools import groupby
@@ -31,6 +32,7 @@ from PIL import Image
 from app.core.config import settings
 from app.models.media import MediaUsageType
 from app.models.paper import Paper, PaperQuestion, PaperQuestionMedia
+from app.services.diagrams import diagram_caption, diagram_code, diagram_png
 from app.services.paper_snapshot import MARKDOWN_IMAGE, media_storage_path, snapshot_media_markdown
 
 SnapshotMedia = Mapping[int, Sequence[PaperQuestionMedia]]
@@ -126,6 +128,9 @@ def export_markdown(
             media = media_by_question.get(q.id, ())
             stem, *sub_stems = _stem_parts(q)
             lines.extend((f"**{q.display_order}.** ({_score_text(q.score)}分) {stem}", ""))
+            if code := diagram_code(q.stem_snapshot):
+                encoded = b64encode(diagram_png(code)).decode("ascii")
+                lines.extend((f"![{diagram_caption(code)}](data:image/png;base64,{encoded})", ""))
             for part in (*sub_stems, *_related_images(media, MediaUsageType.STEM)):
                 lines.extend((part, ""))
             if q.options_snapshot:
@@ -230,6 +235,10 @@ def export_docx(
 
             stem, *sub_stems = _stem_parts(q)
             _add_rich_text(qp, stem, m_root, 11)
+            if code := diagram_code(q.stem_snapshot):
+                figure = doc.add_paragraph()
+                figure.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                figure.add_run().add_picture(io.BytesIO(diagram_png(code)), width=Inches(3.2))
             for sub_stem in sub_stems:
                 _add_rich_text(doc.add_paragraph(), sub_stem, m_root, 11)
 

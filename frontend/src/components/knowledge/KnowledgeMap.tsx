@@ -9,6 +9,7 @@ import type { KnowledgePoint } from "@/lib/types";
 import { Button, ErrorBox, Input, Loading, WorkspaceIcon } from "@/components/ui";
 import { BranchMap } from "./BranchMap";
 import { PositionMap } from "./PositionMap";
+import { PracticePanel } from "./PracticePanel";
 import styles from "./map.module.css";
 
 function ShareLink({ code, student }: { code?: string | null; student: boolean }) {
@@ -41,7 +42,7 @@ function ShareLink({ code, student }: { code?: string | null; student: boolean }
     <Button className="shrink-0" onClick={share}>{student ? "分享" : "分享给学生"}</Button>
     <dialog ref={dialog} aria-labelledby="share-heading" className="workspace-enter w-[min(92vw,28rem)] rounded-2xl bg-white p-6 text-foreground shadow-2xl backdrop:bg-slate-950/35 backdrop:backdrop-blur-sm">
       <h2 className="text-lg font-semibold" id="share-heading">分享学生版图谱</h2>
-      <p className="my-3 text-sm leading-6 text-muted-foreground">任何获得链接的人都可免登录查看六册标准目录。
+      <p className="my-3 text-sm leading-6 text-muted-foreground">任何获得链接的人都可免登录查看六册标准目录和练习。
         {standard ? "链接会按编码定位当前主题。" : code ? "自建节点仅教师可见，链接将打开全景。" : "链接将打开全景。"}
       </p>
       <Input ref={input} value={url?.href ?? ""} readOnly aria-label="学生版链接" onFocus={(e) => e.target.select()} />
@@ -137,12 +138,13 @@ export function KnowledgeMap({ student = false }: { student?: boolean }) {
         </React.Fragment>)}
         {selected && <button className="ml-auto rounded-lg bg-muted px-3 py-1.5 text-xs font-medium hover:bg-accent" onClick={() => navigate(selected.parents.at(-1))}>返回上级</button>}
       </nav>
+      {student && leaf && selected.code && <PracticePanel key={selected.code} code={selected.code} name={selected.name} />}
       <div className={selected ? styles.explorer : undefined}>
         {selected && <PositionMap roots={catalog.roots} path={path} navigate={navigate} />}
         {nodes.length ? <BranchMap path={path} center={center} nodes={nodes} catalog={catalog} selected={leaf ? id : undefined} navigate={navigate} />
           : <p className="p-16 text-center text-sm text-muted-foreground">暂无可展示的知识点。</p>}
       </div>
-      <div className="flex min-h-20 flex-wrap items-center justify-between gap-3 border-t px-5 py-4" aria-live="polite">
+      {!(student && leaf) && <div className="flex min-h-20 flex-wrap items-center justify-between gap-3 border-t px-5 py-4" aria-live="polite">
         {selected ? <>
           <div className="min-w-0 flex-1 basis-48" key={id}>
             <h2 className="workspace-enter break-words font-semibold">{selected.name}</h2>
@@ -151,7 +153,7 @@ export function KnowledgeMap({ student = false }: { student?: boolean }) {
           {student ? <Button variant="outline" onClick={() => navigate()}>回到全景</Button>
             : <Link className="work-action work-action-primary" href={`/questions?kp=${id}`}>查看直接关联题目</Link>}
         </> : <p className="text-sm text-muted-foreground">{(student ? code : params.has("node")) ? "此节点已停用或不存在，已显示全景。" : "选择册次展开章节，再选择小节查看考点。可拖动画布或使用方向键平移。"}</p>}
-      </div>
+      </div>}
     </section>
   </div>;
 }

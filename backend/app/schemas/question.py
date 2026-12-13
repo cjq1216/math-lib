@@ -165,6 +165,7 @@ class QuestionListItem(StrictSchema):
 
 
 class QuestionRead(QuestionListItem):
+    diagram: str | None = None
     default_score: float | None = None
     source_id: int | None = None
     source_page: int | None = None

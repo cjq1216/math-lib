@@ -37,6 +37,7 @@ from app.schemas.question import (
     SubQuestionSet,
 )
 from app.services.audit_service import add_audit_event
+from app.services.diagrams import diagram_url
 
 router = APIRouter()
 
@@ -301,6 +302,7 @@ def get_question(
 
     return {
         **_question_to_dict(question),
+        "diagram": diagram_url(question.stem),
         "default_score": question.default_score,
         "source_id": question.source_id,
         "source_page": question.source_page,

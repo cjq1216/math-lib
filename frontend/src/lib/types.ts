@@ -196,6 +196,7 @@ export interface Question {
 }
 
 export interface QuestionDetail extends Question {
+  diagram?: string | null;
   sub_questions?: SubQuestion[];
   answers?: QuestionAnswer[];
   knowledge_points?: { kp_id: number; is_primary: boolean; weight?: number }[];
@@ -249,6 +250,7 @@ export interface PaperSummary {
 }
 
 export interface PaperQuestionItem {
+  diagram?: string | null;
   id: number;
   display_order: number;
   section?: string | null;

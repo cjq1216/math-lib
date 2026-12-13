@@ -18,6 +18,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { MathText } from "@/components/MathText";
+import { QuestionDiagram } from "@/components/QuestionDiagram";
 import { KnowledgePicker } from "@/components/KnowledgePicker";
 import {
   DIFFICULTY_LABEL,
@@ -569,6 +570,7 @@ export function QuestionEditor({ initial }: Props) {
             <div className="rounded-md border border-border bg-muted/40 p-3">
               <div className="mb-1 text-xs text-muted-foreground">实时预览</div>
               <MathText className="text-sm leading-relaxed">{stem}</MathText>
+              {initial?.diagram && initial.stem === stem && <QuestionDiagram src={initial.diagram} />}
             </div>
 
             <div className="grid grid-cols-2 gap-4 md:grid-cols-4">

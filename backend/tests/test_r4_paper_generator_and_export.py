@@ -1,6 +1,7 @@
 """R4 智能组卷与试卷导出端到端集成测试。"""
 
 import io
+from base64 import b64decode
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -16,6 +17,7 @@ from app.core.config import settings
 from app.models.media import MediaResource, MediaUsageType, QuestionMedia
 from app.models.paper import PaperQuestion, PaperQuestionMedia
 from app.models.question import Question
+from app.practice_v0011 import examples
 from app.services.backup_service import create_backup, restore_from_backup
 from app.services.paper_snapshot import capture_paper_snapshots
 
@@ -402,6 +404,42 @@ def test_export_word_docx_stream(client: TestClient):
     assert "题号" in headers
     assert "参考答案" in headers
     assert len(table.rows) == 5  # 1 表头 + 4 道题
+
+
+def test_release_diagram_stays_on_frozen_paper_after_edit(client: TestClient):
+    _, headers = _init_auth(client)
+    code = "CN-M7B-01-01-04"
+    item = examples("7B")[code]
+    created = client.post("/api/v1/questions/", headers=headers, json={
+        "stem": item["stem"], "question_type": "fill", "answer": item["answer"],
+    })
+    assert created.status_code == 201
+    question_id = created.json()["id"]
+    path = f"/api/v1/public/diagrams/{code}.svg"
+    image = client.get(path)
+    assert image.status_code == 200 and image.headers["content-type"] == "image/svg+xml"
+    assert "<svg " in image.text and "直角三角形" in image.text
+    assert client.get("/api/v1/public/diagrams/LOCAL.svg").status_code == 404
+    assert client.get(f"/api/v1/questions/{question_id}", headers=headers).json()["diagram"] == path
+    generated = client.post("/api/v1/papers/generate", headers=headers, json={
+        "title": "题图随卷保存", "constraint": {"type_distribution": {"fill": 1}},
+    })
+    assert generated.status_code == 200
+    paper = f"/api/v1/papers/{generated.json()['paper_id']}"
+    edited = client.patch(f"/api/v1/questions/{question_id}", headers=headers, json={"stem": "教师改写题干"})
+    assert edited.status_code == 200
+    assert client.get(f"/api/v1/questions/{question_id}", headers=headers).json()["diagram"] is None
+    view = client.get(paper, headers=headers).json()["questions"][0]
+    assert view["stem"] == item["stem"] and view["diagram"] == path
+    word = client.get(f"{paper}/export?format=word", headers=headers)
+    assert word.status_code == 200
+    assert len(docx.Document(io.BytesIO(word.content)).inline_shapes) == 1
+    markdown = client.get(f"{paper}/export?format=markdown", headers=headers)
+    assert markdown.status_code == 200
+    payload = markdown.text.split("data:image/png;base64,", 1)[1].split(")", 1)[0]
+    with Image.open(io.BytesIO(b64decode(payload))) as png:
+        assert png.format == "PNG"
+        png.verify()
 
 
 @pytest.mark.parametrize("paper_mode", ["generate", "add", "replace"])

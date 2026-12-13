@@ -1,0 +1,5 @@
+# Install as compose.override.yaml alongside the shared gateway's compose.yaml.
+services:
+  nginx:
+    ports:
+      - "${LAN_IP:?Set LAN_IP in the gateway .env}:80:8080"

@@ -31,6 +31,7 @@ from app.schemas.paper import (
     PaperSummary,
 )
 from app.services.audit_service import add_audit_event
+from app.services.diagrams import diagram_url
 from app.services.paper_exporter import export_docx, export_markdown
 from app.services.paper_generator import (
     SECTION_NAMES,
@@ -63,6 +64,7 @@ def _pq_to_dict(pq: PaperQuestion) -> dict:
         "section": pq.section,
         "score": pq.score,
         "stem": pq.stem_snapshot,
+        "diagram": diagram_url(pq.stem_snapshot),
         "answer": pq.answer_snapshot,
         "analysis": pq.analysis_snapshot,
         "options": pq.options_snapshot,

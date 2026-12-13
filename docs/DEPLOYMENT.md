@@ -247,9 +247,24 @@ docker compose ps
 curl --noproxy '*' -fsS http://math.localhost/api/v1/auth/bootstrap-status
 ```
 
-打开 `http://math.localhost/` 注册首位管理员。`http://math.localhost/learn` 免登录浏览。回环地址只供本机使用，跨设备分享需另配可达的站点和 HTTPS。日常更新仅需在题库目录执行 `docker compose up -d --build --wait`。停止题库可用 `docker compose down`，其他站点和网关继续运行。
+打开 `http://math.localhost/` 注册首位管理员。`http://math.localhost/learn` 免登录浏览。日常更新仅需在题库目录执行 `docker compose up -d --build --wait`。停止题库可用 `docker compose down`，其他站点和网关继续运行。
 
 新项目将其入口容器加入外部网络 `local-gateway`，设置唯一别名，在 `$GATEWAY/conf.d/` 增加对应的 `.conf`。参考 `math.localhost.conf` 替换 `server_name` 和上游别名、端口。使用上面的 `nginx -t` 和 `nginx -s reload` 命令检查并加载配置。容器重建后由 Docker DNS 更新上游地址。
+
+### 同一局域网内访问题库
+
+用 `ip -br -4 addr` 和 `ip -4 route` 查找实体网卡的 IPv4 地址与网段。在网关目录的 `.env` 中添加 `LAN_IP`，例如 `192.168.1.163`。下面以同一网段 `192.168.1.0/24` 为例。在项目根目录执行，已有网关覆盖文件时合并其中的端口条目。
+
+```sh
+GATEWAY="$HOME/.config/docker-gateway"
+LAN_CIDR=192.168.1.0/24
+install -m 644 deploy/gateway/compose.lan.yaml "$GATEWAY/compose.override.yaml"
+sed "s|\${LAN_CIDR}|$LAN_CIDR|g" deploy/gateway/math-lan.conf.template > "$GATEWAY/conf.d/math-lan.conf"
+docker compose --project-directory "$GATEWAY" run --rm --no-deps nginx nginx -t
+docker compose --project-directory "$GATEWAY" up -d --wait
+```
+
+同一网络的设备用 `http://<LAN_IP>/learn` 浏览和分享学生图谱，教师通过 `http://<LAN_IP>/` 登录。独立监听端口只转发题库，已有本机域名照常使用。访客网络的设备隔离可能阻止访问。主机地址由 DHCP 分配时可在路由器上设置地址保留。此入口使用 HTTP，限可信局域网。公共或跨网访问应部署 HTTPS。
 
 ---
 

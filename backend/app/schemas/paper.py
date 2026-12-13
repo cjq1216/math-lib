@@ -72,6 +72,7 @@ class PaperSummary(StrictSchema):
 
 
 class PaperQuestionRead(StrictSchema):
+    diagram: str | None = None
     id: int
     display_order: int
     section: str | None = None

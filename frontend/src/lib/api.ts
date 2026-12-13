@@ -50,6 +50,23 @@ export async function getStudentTree(signal: AbortSignal): Promise<KnowledgePoin
   return response.json();
 }
 
+export interface StudentPractice {
+  level: string;
+  stem: string;
+  options: string[];
+  hint: string;
+  analysis: string;
+  answer: string;
+  diagram: string | null;
+}
+
+export async function getStudentPractice(code: string, signal: AbortSignal): Promise<StudentPractice[]> {
+  const path = `/api/v1/public/knowledge/${encodeURIComponent(code)}/examples`;
+  const response = await fetch(`${BASE}${path}`, { credentials: "omit", signal });
+  if (!response.ok) throw new ApiError(response.status, "练习暂时不可用，请稍后重试");
+  return response.json();
+}
+
 export async function refreshAccessToken(): Promise<string | null> {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {

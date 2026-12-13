@@ -108,8 +108,9 @@ math-lib/
 | 题库 | `/questions` |
 | 新建/编辑题目 | `/questions/new`、`/questions/[id]/edit` |
 | 知识点 | `/knowledge` |
-| 学生只读图谱 | `/learn`，无需登录。教师可在图谱中点击「分享给学生」复制当前主题链接。 |
+| 学生只读图谱 | `/learn`，无需登录。打开末级考点可做例题和三层练习，按需查看提示、解析及答案。教师可在图谱中复制当前主题的分享链接。 |
 | 知识图谱 | `/knowledge/map`，升级至 `0009_junior_math` 自动初始化六册目录，见[方案与使用说明](docs/HANDOFF.md#初中数学题库优化方案) |
+| 初始题库 | 升级至 `0011_tiered_practice` 后，空库预置 529 道例题、36 道综合题和 1,587 道分层练习。教师可在 `/questions` 按考点筛选和校对，详见[题库说明](docs/HANDOFF.md#初始例题库)。 |
 | 试卷与智能组卷 | `/papers`、`/papers/generate` |
 | 班级与学生 | `/classes`、`/classes/[id]` |
 | 作业 | `/homework`、`/homework/[id]` |
